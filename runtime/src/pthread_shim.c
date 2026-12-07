@@ -1,0 +1,683 @@
+#define _GNU_SOURCE
+#include "bg3_cpu.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "BG3PTH", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "BG3PTH", __VA_ARGS__)
+#else
+#define LOGI(...) do { fprintf(stderr, "[pth] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#define LOGW(...) do { fprintf(stderr, "[pth][WARN] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#endif
+
+/* ============================================================================
+ * x86-64 glibc -> Host pthread primitive bridges
+ *
+ * x86-64 glibc sizes:
+ *   pthread_mutex_t   = 40 bytes (offset 16 = __kind: 0=NORMAL, 1=RECURSIVE, 2=ERRORCHECK)
+ *   pthread_cond_t    = 48 bytes
+ *   pthread_rwlock_t  = 56 bytes
+ *   sem_t             = 32 bytes
+ *   pthread_attr_t    = 56 bytes
+ *   pthread_mutexattr_t = 4 bytes
+ *   pthread_condattr_t  = 4 bytes
+ *   pthread_rwlockattr_t = 8 bytes
+ *   pthread_spinlock_t  = 4 bytes
+ *   pthread_once_t      = 4 bytes
+ *
+ * We embed a 64-bit magic + host pointer inside the guest struct (lazy-init on
+ * first use for statically zero/initializer-created mutexes/conds/rwlocks!).
+ * ============================================================================ */
+
+#define MAGIC_MUTEX  0x4D54583155473342ULL
+#define MAGIC_COND   0x434E443155473342ULL
+#define MAGIC_RWLOCK 0x52574C3155473342ULL
+#define MAGIC_SEM    0x53454D3155473342ULL
+
+typedef struct GuestBox {
+    uint64_t magic;
+    void *host_ptr;
+} GuestBox;
+
+static pthread_mutex_t g_lazy_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *get_or_init_mutex(void *gmem) {
+    if (!gmem) return NULL;
+    GuestBox *box = (GuestBox *)gmem;
+    if (__atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_MUTEX) {
+        return (pthread_mutex_t *)box->host_ptr;
+    }
+    pthread_mutex_lock(&g_lazy_init_lock);
+    if (__atomic_load_n(&box->magic, __ATOMIC_RELAXED) != MAGIC_MUTEX) {
+        /* Inspect glibc __kind at byte offset 16 (before we overwrite bytes 0..15). */
+        int kind = 0;
+        memcpy(&kind, (const uint8_t *)gmem + 16, sizeof(int));
+        pthread_mutex_t *hm = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        if ((kind & 3) == 1) {
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        } else if ((kind & 3) == 2) {
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
+        }
+        pthread_mutex_init(hm, &attr);
+        pthread_mutexattr_destroy(&attr);
+        box->host_ptr = hm;
+        __atomic_store_n(&box->magic, MAGIC_MUTEX, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_t *res = (pthread_mutex_t *)box->host_ptr;
+    pthread_mutex_unlock(&g_lazy_init_lock);
+    return res;
+}
+
+static pthread_cond_t *get_or_init_cond(void *gmem) {
+    if (!gmem) return NULL;
+    GuestBox *box = (GuestBox *)gmem;
+    if (__atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_COND) {
+        return (pthread_cond_t *)box->host_ptr;
+    }
+    pthread_mutex_lock(&g_lazy_init_lock);
+    if (__atomic_load_n(&box->magic, __ATOMIC_RELAXED) != MAGIC_COND) {
+        pthread_cond_t *hc = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
+        pthread_cond_init(hc, NULL);
+        box->host_ptr = hc;
+        __atomic_store_n(&box->magic, MAGIC_COND, __ATOMIC_RELEASE);
+    }
+    pthread_cond_t *res = (pthread_cond_t *)box->host_ptr;
+    pthread_mutex_unlock(&g_lazy_init_lock);
+    return res;
+}
+
+static pthread_rwlock_t *get_or_init_rwlock(void *gmem) {
+    if (!gmem) return NULL;
+    GuestBox *box = (GuestBox *)gmem;
+    if (__atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_RWLOCK) {
+        return (pthread_rwlock_t *)box->host_ptr;
+    }
+    pthread_mutex_lock(&g_lazy_init_lock);
+    if (__atomic_load_n(&box->magic, __ATOMIC_RELAXED) != MAGIC_RWLOCK) {
+        pthread_rwlock_t *hr = (pthread_rwlock_t *)calloc(1, sizeof(pthread_rwlock_t));
+        pthread_rwlock_init(hr, NULL);
+        box->host_ptr = hr;
+        __atomic_store_n(&box->magic, MAGIC_RWLOCK, __ATOMIC_RELEASE);
+    }
+    pthread_rwlock_t *res = (pthread_rwlock_t *)box->host_ptr;
+    pthread_mutex_unlock(&g_lazy_init_lock);
+    return res;
+}
+
+static sem_t *get_or_init_sem(void *gmem) {
+    if (!gmem) return NULL;
+    GuestBox *box = (GuestBox *)gmem;
+    if (__atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_SEM) {
+        return (sem_t *)box->host_ptr;
+    }
+    pthread_mutex_lock(&g_lazy_init_lock);
+    if (__atomic_load_n(&box->magic, __ATOMIC_RELAXED) != MAGIC_SEM) {
+        sem_t *hs = (sem_t *)calloc(1, sizeof(sem_t));
+        sem_init(hs, 0, 0);
+        box->host_ptr = hs;
+        __atomic_store_n(&box->magic, MAGIC_SEM, __ATOMIC_RELEASE);
+    }
+    sem_t *res = (sem_t *)box->host_ptr;
+    pthread_mutex_unlock(&g_lazy_init_lock);
+    return res;
+}
+
+/* Guest pthread_key table (supports guest destructor callbacks!). */
+#define MAX_GUEST_KEYS 1024
+static struct {
+    int used;
+    uint64_t guest_dtor;
+    pthread_key_t host_key;
+} g_keys[MAX_GUEST_KEYS];
+static pthread_mutex_t g_key_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void run_guest_key_dtors(SeCpu *cpu) {
+    for (int pass = 0; pass < 4; pass++) {
+        int any = 0;
+        for (int i = 0; i < MAX_GUEST_KEYS; i++) {
+            if (!g_keys[i].used || g_keys[i].guest_dtor == 0) continue;
+            void *val = pthread_getspecific(g_keys[i].host_key);
+            if (val != NULL) {
+                pthread_setspecific(g_keys[i].host_key, NULL);
+                bg3_call_guest(cpu, g_keys[i].guest_dtor, (uint64_t)(uintptr_t)val, 0, 0, 0, 0, 0);
+                any = 1;
+            }
+        }
+        if (!any) break;
+    }
+}
+
+/* Guest thread bootstrap. */
+typedef struct GuestThreadLaunch {
+    uint64_t start_routine;
+    uint64_t arg;
+    size_t stack_size;
+} GuestThreadLaunch;
+
+static void *guest_thread_entry(void *opaque) {
+    GuestThreadLaunch *l = (GuestThreadLaunch *)opaque;
+    uint64_t fn = l->start_routine;
+    uint64_t arg = l->arg;
+    size_t stksz = l->stack_size;
+    free(l);
+
+    Bg3ThreadState *ts = bg3_thread_create_state(stksz);
+    if (!ts) return NULL;
+    uint64_t retval = bg3_call_guest(&ts->cpu, fn, arg, 0, 0, 0, 0, 0);
+    run_guest_key_dtors(&ts->cpu);
+    bg3_thread_destroy_state(ts);
+    return (void *)(uintptr_t)retval;
+}
+
+/* Guest pthread_attr_t stores simple fields at offset 0: stack_size (u64), detachstate (i32). */
+typedef struct GuestPthreadAttr {
+    size_t stack_size;
+    int detach_state;
+} GuestPthreadAttr;
+
+static int32_t shim_pthread_attr_init(SeCpu *c) {
+    GuestPthreadAttr *a = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG0(c);
+    if (a) { a->stack_size = 8 * 1024 * 1024; a->detach_state = PTHREAD_CREATE_JOINABLE; }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_attr_destroy(SeCpu *c) { return sysv_ret(c, 0); }
+static int32_t shim_pthread_attr_setstacksize(SeCpu *c) {
+    GuestPthreadAttr *a = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG0(c);
+    if (a) a->stack_size = (size_t)SYSV_ARG1(c);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_attr_getstacksize(SeCpu *c) {
+    GuestPthreadAttr *a = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG0(c);
+    size_t *out = (size_t *)(uintptr_t)SYSV_ARG1(c);
+    if (out) *out = (a && a->stack_size) ? a->stack_size : (8 * 1024 * 1024);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_attr_setdetachstate(SeCpu *c) {
+    GuestPthreadAttr *a = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG0(c);
+    if (a) a->detach_state = (int)SYSV_ARG1(c);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_attr_getdetachstate(SeCpu *c) {
+    GuestPthreadAttr *a = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG0(c);
+    int *out = (int *)(uintptr_t)SYSV_ARG1(c);
+    if (out) *out = a ? a->detach_state : PTHREAD_CREATE_JOINABLE;
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_attr_noop(SeCpu *c) { return sysv_ret(c, 0); }
+
+static int32_t shim_pthread_create(SeCpu *c) {
+    uint64_t *tid_out = (uint64_t *)(uintptr_t)SYSV_ARG0(c);
+    GuestPthreadAttr *ga = (GuestPthreadAttr *)(uintptr_t)SYSV_ARG1(c);
+    uint64_t start_fn = SYSV_ARG2(c);
+    uint64_t arg = SYSV_ARG3(c);
+
+    GuestThreadLaunch *l = (GuestThreadLaunch *)malloc(sizeof(*l));
+    l->start_routine = start_fn;
+    l->arg = arg;
+    l->stack_size = (ga && ga->stack_size >= 2 * 1024 * 1024) ? ga->stack_size : (8 * 1024 * 1024);
+
+    pthread_attr_t ha;
+    pthread_attr_init(&ha);
+    pthread_attr_setstacksize(&ha, 4 * 1024 * 1024);
+    if (ga && ga->detach_state == PTHREAD_CREATE_DETACHED) {
+        pthread_attr_setdetachstate(&ha, PTHREAD_CREATE_DETACHED);
+    }
+
+    pthread_t pt = 0;
+    int rc = pthread_create(&pt, &ha, guest_thread_entry, l);
+    pthread_attr_destroy(&ha);
+    if (rc != 0) {
+        free(l);
+        return sysv_ret(c, (uint64_t)rc);
+    }
+    if (tid_out) *tid_out = (uint64_t)(uintptr_t)pt;
+    return sysv_ret(c, 0);
+}
+
+static int32_t shim_pthread_join(SeCpu *c) {
+    pthread_t pt = (pthread_t)(uintptr_t)SYSV_ARG0(c);
+    void **retval = (void **)(uintptr_t)SYSV_ARG1(c);
+    int rc = pthread_join(pt, retval);
+    return sysv_ret(c, (uint64_t)rc);
+}
+static int32_t shim_pthread_detach(SeCpu *c) {
+    return sysv_ret(c, (uint64_t)pthread_detach((pthread_t)(uintptr_t)SYSV_ARG0(c)));
+}
+static int32_t shim_pthread_self(SeCpu *c) {
+    return sysv_ret(c, (uint64_t)(uintptr_t)pthread_self());
+}
+static int32_t shim_pthread_equal(SeCpu *c) {
+    return sysv_ret(c, (uint64_t)pthread_equal((pthread_t)(uintptr_t)SYSV_ARG0(c),
+                                               (pthread_t)(uintptr_t)SYSV_ARG1(c)));
+}
+static int32_t shim_pthread_exit(SeCpu *c) {
+    Bg3ThreadState *ts = bg3_current_thread();
+    void *ret = (void *)(uintptr_t)SYSV_ARG0(c);
+    if (ts) {
+        run_guest_key_dtors(&ts->cpu);
+        bg3_thread_destroy_state(ts);
+    }
+    pthread_exit(ret);
+    return SE_OK;
+}
+static int32_t shim_pthread_setname_np(SeCpu *c) {
+    pthread_t pt = (pthread_t)(uintptr_t)SYSV_ARG0(c);
+    const char *nm = (const char *)(uintptr_t)SYSV_ARG1(c);
+    if (!nm) return sysv_ret(c, 0);
+    char trunc[16];
+    snprintf(trunc, sizeof(trunc), "%.15s", nm);
+    return sysv_ret(c, (uint64_t)pthread_setname_np(pt, trunc));
+}
+static int32_t shim_pthread_getname_np(SeCpu *c) {
+    char *buf = (char *)(uintptr_t)SYSV_ARG1(c);
+    size_t len = (size_t)SYSV_ARG2(c);
+    if (buf && len > 0) snprintf(buf, len, "bg3-worker");
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_yield(SeCpu *c) {
+    sched_yield();
+    return sysv_ret(c, 0);
+}
+
+/* Mutexes */
+static int32_t shim_pthread_mutexattr_init(SeCpu *c) {
+    int *a = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (a) *a = 0;
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_mutexattr_destroy(SeCpu *c) { return sysv_ret(c, 0); }
+static int32_t shim_pthread_mutexattr_settype(SeCpu *c) {
+    int *a = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (a) *a = (int)SYSV_ARG1(c);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_mutexattr_gettype(SeCpu *c) {
+    int *a = (int *)(uintptr_t)SYSV_ARG0(c);
+    int *out = (int *)(uintptr_t)SYSV_ARG1(c);
+    if (out) *out = a ? *a : 0;
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_mutex_init(SeCpu *c) {
+    void *gm = (void *)(uintptr_t)SYSV_ARG0(c);
+    const int *ga = (const int *)(uintptr_t)SYSV_ARG1(c);
+    if (!gm) return sysv_ret(c, EINVAL);
+    memset(gm, 0, 40);
+    if (ga) {
+        int kind = *ga;
+        memcpy((uint8_t *)gm + 16, &kind, sizeof(int));
+    }
+    get_or_init_mutex(gm);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_mutex_destroy(SeCpu *c) {
+    GuestBox *box = (GuestBox *)(uintptr_t)SYSV_ARG0(c);
+    if (box && __atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_MUTEX) {
+        pthread_mutex_t *hm = (pthread_mutex_t *)box->host_ptr;
+        __atomic_store_n(&box->magic, 0, __ATOMIC_RELEASE);
+        box->host_ptr = NULL;
+        if (hm) {
+            pthread_mutex_destroy(hm);
+            free(hm);
+        }
+    }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_mutex_lock(SeCpu *c) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hm ? (uint64_t)pthread_mutex_lock(hm) : EINVAL);
+}
+static int32_t shim_pthread_mutex_trylock(SeCpu *c) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hm ? (uint64_t)pthread_mutex_trylock(hm) : EINVAL);
+}
+static int32_t shim_pthread_mutex_unlock(SeCpu *c) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hm ? (uint64_t)pthread_mutex_unlock(hm) : EINVAL);
+}
+static int32_t shim_pthread_mutex_timedlock(SeCpu *c) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG0(c));
+    const struct timespec *ts = (const struct timespec *)(uintptr_t)SYSV_ARG1(c);
+    if (!hm) return sysv_ret(c, EINVAL);
+#ifdef __ANDROID__
+    if (pthread_mutex_trylock(hm) == 0) return sysv_ret(c, 0);
+    (void)ts;
+    return sysv_ret(c, (uint64_t)pthread_mutex_lock(hm));
+#else
+    return sysv_ret(c, (uint64_t)pthread_mutex_timedlock(hm, ts));
+#endif
+}
+
+/* Condition variables */
+static int32_t shim_pthread_condattr_init(SeCpu *c) {
+    int *a = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (a) *a = CLOCK_REALTIME;
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_condattr_destroy(SeCpu *c) { return sysv_ret(c, 0); }
+static int32_t shim_pthread_condattr_setclock(SeCpu *c) {
+    int *a = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (a) *a = (int)SYSV_ARG1(c);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_cond_init(SeCpu *c) {
+    void *gc = (void *)(uintptr_t)SYSV_ARG0(c);
+    const int *ga = (const int *)(uintptr_t)SYSV_ARG1(c);
+    if (!gc) return sysv_ret(c, EINVAL);
+    memset(gc, 0, 48);
+    pthread_cond_t *hc = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    if (ga && *ga == CLOCK_MONOTONIC) {
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    }
+    pthread_cond_init(hc, &ca);
+    pthread_condattr_destroy(&ca);
+    GuestBox *box = (GuestBox *)gc;
+    box->host_ptr = hc;
+    __atomic_store_n(&box->magic, MAGIC_COND, __ATOMIC_RELEASE);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_cond_destroy(SeCpu *c) {
+    GuestBox *box = (GuestBox *)(uintptr_t)SYSV_ARG0(c);
+    if (box && __atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_COND) {
+        pthread_cond_t *hc = (pthread_cond_t *)box->host_ptr;
+        __atomic_store_n(&box->magic, 0, __ATOMIC_RELEASE);
+        box->host_ptr = NULL;
+        if (hc) {
+            pthread_cond_destroy(hc);
+            free(hc);
+        }
+    }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_cond_wait(SeCpu *c) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)SYSV_ARG0(c));
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG1(c));
+    return sysv_ret(c, (hc && hm) ? (uint64_t)pthread_cond_wait(hc, hm) : EINVAL);
+}
+static int32_t shim_pthread_cond_timedwait(SeCpu *c) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)SYSV_ARG0(c));
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)SYSV_ARG1(c));
+    const struct timespec *ts = (const struct timespec *)(uintptr_t)SYSV_ARG2(c);
+    return sysv_ret(c, (hc && hm && ts) ? (uint64_t)pthread_cond_timedwait(hc, hm, ts) : EINVAL);
+}
+static int32_t shim_pthread_cond_signal(SeCpu *c) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hc ? (uint64_t)pthread_cond_signal(hc) : EINVAL);
+}
+static int32_t shim_pthread_cond_broadcast(SeCpu *c) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hc ? (uint64_t)pthread_cond_broadcast(hc) : EINVAL);
+}
+
+/* RW locks */
+static int32_t shim_pthread_rwlock_init(SeCpu *c) {
+    void *gr = (void *)(uintptr_t)SYSV_ARG0(c);
+    if (!gr) return sysv_ret(c, EINVAL);
+    memset(gr, 0, 56);
+    get_or_init_rwlock(gr);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_rwlock_destroy(SeCpu *c) {
+    GuestBox *box = (GuestBox *)(uintptr_t)SYSV_ARG0(c);
+    if (box && __atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_RWLOCK) {
+        pthread_rwlock_t *hr = (pthread_rwlock_t *)box->host_ptr;
+        __atomic_store_n(&box->magic, 0, __ATOMIC_RELEASE);
+        box->host_ptr = NULL;
+        if (hr) { pthread_rwlock_destroy(hr); free(hr); }
+    }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_rwlock_rdlock(SeCpu *c) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hr ? (uint64_t)pthread_rwlock_rdlock(hr) : EINVAL);
+}
+static int32_t shim_pthread_rwlock_tryrdlock(SeCpu *c) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hr ? (uint64_t)pthread_rwlock_tryrdlock(hr) : EINVAL);
+}
+static int32_t shim_pthread_rwlock_wrlock(SeCpu *c) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hr ? (uint64_t)pthread_rwlock_wrlock(hr) : EINVAL);
+}
+static int32_t shim_pthread_rwlock_trywrlock(SeCpu *c) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hr ? (uint64_t)pthread_rwlock_trywrlock(hr) : EINVAL);
+}
+static int32_t shim_pthread_rwlock_unlock(SeCpu *c) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)SYSV_ARG0(c));
+    return sysv_ret(c, hr ? (uint64_t)pthread_rwlock_unlock(hr) : EINVAL);
+}
+
+/* Spinlocks (4-byte atomic integer directly in guest memory) */
+static int32_t shim_pthread_spin_init(SeCpu *c) {
+    int *s = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (s) __atomic_store_n(s, 0, __ATOMIC_RELEASE);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_spin_destroy(SeCpu *c) { return sysv_ret(c, 0); }
+static int32_t shim_pthread_spin_lock(SeCpu *c) {
+    int *s = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (!s) return sysv_ret(c, EINVAL);
+    while (__atomic_exchange_n(s, 1, __ATOMIC_ACQUIRE) != 0) {
+        sched_yield();
+    }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_spin_unlock(SeCpu *c) {
+    int *s = (int *)(uintptr_t)SYSV_ARG0(c);
+    if (s) __atomic_store_n(s, 0, __ATOMIC_RELEASE);
+    return sysv_ret(c, 0);
+}
+
+/* pthread_once (4-byte state: 0=uninit, 1=running, 2=done) */
+static pthread_mutex_t g_once_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_once_cond = PTHREAD_COND_INITIALIZER;
+static int32_t shim_pthread_once(SeCpu *c) {
+    int32_t *ctrl = (int32_t *)(uintptr_t)SYSV_ARG0(c);
+    uint64_t init_fn = SYSV_ARG1(c);
+    if (!ctrl || !init_fn) return sysv_ret(c, EINVAL);
+    if (__atomic_load_n(ctrl, __ATOMIC_ACQUIRE) == 2) return sysv_ret(c, 0);
+    pthread_mutex_lock(&g_once_lock);
+    while (__atomic_load_n(ctrl, __ATOMIC_RELAXED) == 1) {
+        pthread_cond_wait(&g_once_cond, &g_once_lock);
+    }
+    if (__atomic_load_n(ctrl, __ATOMIC_RELAXED) == 0) {
+        __atomic_store_n(ctrl, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_once_lock);
+        bg3_call_guest(c, init_fn, 0, 0, 0, 0, 0, 0);
+        pthread_mutex_lock(&g_once_lock);
+        __atomic_store_n(ctrl, 2, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&g_once_cond);
+    }
+    pthread_mutex_unlock(&g_once_lock);
+    return sysv_ret(c, 0);
+}
+
+/* pthread_key_* */
+static int32_t shim_pthread_key_create(SeCpu *c) {
+    uint32_t *key_out = (uint32_t *)(uintptr_t)SYSV_ARG0(c);
+    uint64_t dtor = SYSV_ARG1(c);
+    pthread_mutex_lock(&g_key_lock);
+    for (int i = 0; i < MAX_GUEST_KEYS; i++) {
+        if (!g_keys[i].used) {
+            if (pthread_key_create(&g_keys[i].host_key, NULL) != 0) {
+                pthread_mutex_unlock(&g_key_lock);
+                return sysv_ret(c, EAGAIN);
+            }
+            g_keys[i].used = 1;
+            g_keys[i].guest_dtor = dtor;
+            if (key_out) *key_out = (uint32_t)i;
+            pthread_mutex_unlock(&g_key_lock);
+            return sysv_ret(c, 0);
+        }
+    }
+    pthread_mutex_unlock(&g_key_lock);
+    return sysv_ret(c, EAGAIN);
+}
+static int32_t shim_pthread_key_delete(SeCpu *c) {
+    uint32_t k = (uint32_t)SYSV_ARG0(c);
+    pthread_mutex_lock(&g_key_lock);
+    if (k < MAX_GUEST_KEYS && g_keys[k].used) {
+        pthread_key_delete(g_keys[k].host_key);
+        g_keys[k].used = 0;
+        g_keys[k].guest_dtor = 0;
+    }
+    pthread_mutex_unlock(&g_key_lock);
+    return sysv_ret(c, 0);
+}
+static int32_t shim_pthread_getspecific(SeCpu *c) {
+    uint32_t k = (uint32_t)SYSV_ARG0(c);
+    if (k >= MAX_GUEST_KEYS || !g_keys[k].used) return sysv_ret(c, 0);
+    return sysv_ret(c, (uint64_t)(uintptr_t)pthread_getspecific(g_keys[k].host_key));
+}
+static int32_t shim_pthread_setspecific(SeCpu *c) {
+    uint32_t k = (uint32_t)SYSV_ARG0(c);
+    const void *v = (const void *)(uintptr_t)SYSV_ARG1(c);
+    if (k >= MAX_GUEST_KEYS || !g_keys[k].used) return sysv_ret(c, EINVAL);
+    return sysv_ret(c, (uint64_t)pthread_setspecific(g_keys[k].host_key, v));
+}
+
+/* Semaphores */
+static int32_t shim_sem_init(SeCpu *c) {
+    void *gs = (void *)(uintptr_t)SYSV_ARG0(c);
+    int pshared = (int)SYSV_ARG1(c);
+    unsigned int val = (unsigned int)SYSV_ARG2(c);
+    if (!gs) return sysv_ret(c, (uint64_t)-1);
+    memset(gs, 0, 32);
+    sem_t *hs = (sem_t *)calloc(1, sizeof(sem_t));
+    int rc = sem_init(hs, pshared, val);
+    GuestBox *box = (GuestBox *)gs;
+    box->host_ptr = hs;
+    __atomic_store_n(&box->magic, MAGIC_SEM, __ATOMIC_RELEASE);
+    return sysv_ret(c, (uint64_t)(int64_t)rc);
+}
+static int32_t shim_sem_destroy(SeCpu *c) {
+    GuestBox *box = (GuestBox *)(uintptr_t)SYSV_ARG0(c);
+    if (box && __atomic_load_n(&box->magic, __ATOMIC_ACQUIRE) == MAGIC_SEM) {
+        sem_t *hs = (sem_t *)box->host_ptr;
+        __atomic_store_n(&box->magic, 0, __ATOMIC_RELEASE);
+        box->host_ptr = NULL;
+        if (hs) { sem_destroy(hs); free(hs); }
+    }
+    return sysv_ret(c, 0);
+}
+static int32_t shim_sem_wait(SeCpu *c) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)SYSV_ARG0(c));
+    int rc = hs ? sem_wait(hs) : -1;
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return sysv_ret(c, (uint64_t)(int64_t)rc);
+}
+static int32_t shim_sem_timedwait(SeCpu *c) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)SYSV_ARG0(c));
+    const struct timespec *ts = (const struct timespec *)(uintptr_t)SYSV_ARG1(c);
+    int rc = (hs && ts) ? sem_timedwait(hs, ts) : -1;
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return sysv_ret(c, (uint64_t)(int64_t)rc);
+}
+static int32_t shim_sem_post(SeCpu *c) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)SYSV_ARG0(c));
+    int rc = hs ? sem_post(hs) : -1;
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return sysv_ret(c, (uint64_t)(int64_t)rc);
+}
+
+void bg3_register_pthread_shims(void) {
+    bg3_register_trampoline("pthread_create", shim_pthread_create);
+    bg3_register_trampoline("pthread_join", shim_pthread_join);
+    bg3_register_trampoline("pthread_detach", shim_pthread_detach);
+    bg3_register_trampoline("pthread_self", shim_pthread_self);
+    bg3_register_trampoline("pthread_equal", shim_pthread_equal);
+    bg3_register_trampoline("pthread_exit", shim_pthread_exit);
+    bg3_register_trampoline("pthread_setname_np", shim_pthread_setname_np);
+    bg3_register_trampoline("pthread_getname_np", shim_pthread_getname_np);
+    bg3_register_trampoline("pthread_yield", shim_pthread_yield);
+    bg3_register_trampoline("pthread_setaffinity_np", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_getaffinity_np", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_setschedprio", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_setschedparam", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_getschedparam", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_sigmask", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_cancel", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_atfork", shim_pthread_attr_noop);
+
+    bg3_register_trampoline("pthread_attr_init", shim_pthread_attr_init);
+    bg3_register_trampoline("pthread_attr_destroy", shim_pthread_attr_destroy);
+    bg3_register_trampoline("pthread_attr_setstacksize", shim_pthread_attr_setstacksize);
+    bg3_register_trampoline("pthread_attr_getstacksize", shim_pthread_attr_getstacksize);
+    bg3_register_trampoline("pthread_attr_setdetachstate", shim_pthread_attr_setdetachstate);
+    bg3_register_trampoline("pthread_attr_getdetachstate", shim_pthread_attr_getdetachstate);
+    bg3_register_trampoline("pthread_attr_setschedpolicy", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_attr_setschedparam", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_attr_getschedparam", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_attr_setaffinity_np", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_attr_setinheritsched", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_attr_setscope", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_getattr_np", shim_pthread_attr_init);
+
+    bg3_register_trampoline("pthread_mutexattr_init", shim_pthread_mutexattr_init);
+    bg3_register_trampoline("pthread_mutexattr_destroy", shim_pthread_mutexattr_destroy);
+    bg3_register_trampoline("pthread_mutexattr_settype", shim_pthread_mutexattr_settype);
+    bg3_register_trampoline("pthread_mutexattr_gettype", shim_pthread_mutexattr_gettype);
+    bg3_register_trampoline("pthread_mutexattr_setpshared", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_mutexattr_setprotocol", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_mutexattr_setrobust", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_mutex_init", shim_pthread_mutex_init);
+    bg3_register_trampoline("pthread_mutex_destroy", shim_pthread_mutex_destroy);
+    bg3_register_trampoline("pthread_mutex_lock", shim_pthread_mutex_lock);
+    bg3_register_trampoline("pthread_mutex_trylock", shim_pthread_mutex_trylock);
+    bg3_register_trampoline("pthread_mutex_unlock", shim_pthread_mutex_unlock);
+    bg3_register_trampoline("pthread_mutex_timedlock", shim_pthread_mutex_timedlock);
+
+    bg3_register_trampoline("pthread_condattr_init", shim_pthread_condattr_init);
+    bg3_register_trampoline("pthread_condattr_destroy", shim_pthread_condattr_destroy);
+    bg3_register_trampoline("pthread_condattr_setclock", shim_pthread_condattr_setclock);
+    bg3_register_trampoline("pthread_condattr_setpshared", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_cond_init", shim_pthread_cond_init);
+    bg3_register_trampoline("pthread_cond_destroy", shim_pthread_cond_destroy);
+    bg3_register_trampoline("pthread_cond_wait", shim_pthread_cond_wait);
+    bg3_register_trampoline("pthread_cond_timedwait", shim_pthread_cond_timedwait);
+    bg3_register_trampoline("pthread_cond_signal", shim_pthread_cond_signal);
+    bg3_register_trampoline("pthread_cond_broadcast", shim_pthread_cond_broadcast);
+
+    bg3_register_trampoline("pthread_rwlockattr_init", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_rwlockattr_destroy", shim_pthread_attr_noop);
+    bg3_register_trampoline("pthread_rwlock_init", shim_pthread_rwlock_init);
+    bg3_register_trampoline("pthread_rwlock_destroy", shim_pthread_rwlock_destroy);
+    bg3_register_trampoline("pthread_rwlock_rdlock", shim_pthread_rwlock_rdlock);
+    bg3_register_trampoline("pthread_rwlock_tryrdlock", shim_pthread_rwlock_tryrdlock);
+    bg3_register_trampoline("pthread_rwlock_wrlock", shim_pthread_rwlock_wrlock);
+    bg3_register_trampoline("pthread_rwlock_trywrlock", shim_pthread_rwlock_trywrlock);
+    bg3_register_trampoline("pthread_rwlock_unlock", shim_pthread_rwlock_unlock);
+
+    bg3_register_trampoline("pthread_spin_init", shim_pthread_spin_init);
+    bg3_register_trampoline("pthread_spin_destroy", shim_pthread_spin_destroy);
+    bg3_register_trampoline("pthread_spin_lock", shim_pthread_spin_lock);
+    bg3_register_trampoline("pthread_spin_unlock", shim_pthread_spin_unlock);
+
+    bg3_register_trampoline("pthread_once", shim_pthread_once);
+    bg3_register_trampoline("pthread_key_create", shim_pthread_key_create);
+    bg3_register_trampoline("pthread_key_delete", shim_pthread_key_delete);
+    bg3_register_trampoline("pthread_getspecific", shim_pthread_getspecific);
+    bg3_register_trampoline("pthread_setspecific", shim_pthread_setspecific);
+
+    bg3_register_trampoline("sem_init", shim_sem_init);
+    bg3_register_trampoline("sem_destroy", shim_sem_destroy);
+    bg3_register_trampoline("sem_wait", shim_sem_wait);
+    bg3_register_trampoline("sem_timedwait", shim_sem_timedwait);
+    bg3_register_trampoline("sem_post", shim_sem_post);
+}

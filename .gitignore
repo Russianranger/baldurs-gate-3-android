@@ -1,0 +1,19 @@
+# Build outputs & caches
+build/
+out/
+.gradle-home/
+jit/target/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+
+# Game files (NEVER commit copyrighted BG3 binaries or .pak data!)
+bin/
+Data/
+*.pak
+*.bin
+*.keystore
+*.jks
+*.apk

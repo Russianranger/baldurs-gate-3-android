@@ -1,0 +1,23 @@
+[package]
+name = "bg3-jit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room on-device x86-64 to ARM64/x86-64 Lazy JIT backend for Baldur's Gate 3 (iced-x86 + Cranelift)"
+
+[lib]
+name = "bg3jit"
+crate-type = ["staticlib"]
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "host-arch", "arm64", "x86", "unwind"] }
+cranelift-frontend = "0.138"
+target-lexicon = "0.13"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

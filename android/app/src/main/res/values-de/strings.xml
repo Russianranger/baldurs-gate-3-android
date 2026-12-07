@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Baldur\'s Gate 3</string>
+    <string name="subtitle_lazy">Clean-Room Lazy JIT für Android (v%1$s · Vulkan 1.3)</string>
+    <string name="btn_play">Spielen</string>
+    <string name="btn_import_folder">Ordner wählen</string>
+    <string name="btn_import_pack">Datenpaket wählen (ZIP)</string>
+    <string name="btn_clear_jit_cache">JIT-Cache leeren (%1$s)</string>
+    <string name="res_label">Render-Auflösungslimit:</string>
+    <string name="res_720p">720p (1280×720 · am schnellsten)</string>
+    <string name="res_900p">900p (1600×900 · ausgewogen)</string>
+    <string name="res_1080p">1080p (1920×1080 · scharf)</string>
+    <string name="status_data_found">Spieldaten gefunden (%1$d .pak-Dateien, %2$.1f GB).</string>
+    <string name="status_no_data">Noch keine Spieldaten. Bitte deine Linux-/Steam-Deck-PC-Installation von Baldur\'s Gate 3 importieren.</string>
+    <string name="status_jit_cache_cleared">JIT-Code-Cache geleert. Funktionen werden beim nächsten Start sauber neu kompiliert.</string>
+    <string name="status_jit_cache_empty">leer</string>
+    <string name="status_ready_to_play">%1$s Bereit zum Spielen.</string>
+    <string name="status_pack_unreadable">Datenpaket konnte nicht gelesen werden.</string>
+    <string name="status_pack_unreadable_err">Datenpaket konnte nicht gelesen werden: %1$s</string>
+    <string name="progress_extracting">Entpacke Datenpaket: %1$s … %2$.2f / %3$.2f GB</string>
+    <string name="progress_copying">Kopiere %1$s … %2$.2f / %3$.2f GB</string>
+    <string name="help_text">Benötigt deine eigene Linux-/Steam-Deck-Kopie von Baldur\'s Gate 3 mit bin/bg3, bin/libOsiris.so, bin/libBink2x64.so und Data/*.pak (ca. 148 GB).\n\nEntweder über „Ordner wählen“ importieren, per USB kopieren nach:\n%1$s\noder ein ZIP-/ZIP64-Datenpaket über „Datenpaket wählen (ZIP)“ öffnen bzw. ablegen in:\n%2$s\n\nSpielstände &amp; JIT-Cache: %3$s</string>
+    <string name="imp_missing_dirs">bin/bg3 oder Data/Engine.pak fehlt in diesem Ordner. Bitte wähle deinen Baldur\'s-Gate-3-Linux-Installationsordner.</string>
+    <string name="imp_low_space">Nicht genügend freier Speicherplatz: %1$.1f GB benötigt, %2$.1f GB frei.</string>
+    <string name="imp_cancelled">Import abgebrochen.</string>
+    <string name="imp_done">Import abgeschlossen: %1$d Dateien, %2$.2f GB.</string>
+    <string name="imp_failed">Import fehlgeschlagen: %1$s</string>
+    <string name="imp_pack_no_exe">Das Archiv enthält kein bin/bg3.</string>
+    <string name="imp_pack_done">Datenpaket entpackt: %1$.2f GB.</string>
+</resources>
