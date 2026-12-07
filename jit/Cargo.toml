@@ -7,7 +7,11 @@ description = "Clean-room on-device x86-64 to ARM64/x86-64 Lazy JIT backend for 
 
 [lib]
 name = "bg3jit"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "bg3-aot"
+path = "src/bin/bg3_aot.rs"
 
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }

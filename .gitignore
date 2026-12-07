@@ -10,11 +10,14 @@ android/local.properties
 android/app/src/main/jniLibs/
 
 # Game files (NEVER commit copyrighted BG3 binaries or .pak data!)
-bin/
-Data/
+/bin/
+/Data/
 *.pak
 *.bin
 *.keystore
 *.jks
 *.apk
 third_party/
+
+# Local pre-release audit script
+scripts/audit-clean-tree.py

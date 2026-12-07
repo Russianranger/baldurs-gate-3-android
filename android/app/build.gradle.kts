@@ -9,9 +9,11 @@ android {
         applicationId = "ch.plum.bg3"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.0"
+        versionCode = 5
+        versionName = "0.2.1"
         ndk { abiFilters += "arm64-v8a" }
+        val isLazy = System.getenv("BG3_LAZY_JIT") != "0"
+        buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
     }
     buildFeatures { buildConfig = true }
     packaging { jniLibs { useLegacyPackaging = true } }

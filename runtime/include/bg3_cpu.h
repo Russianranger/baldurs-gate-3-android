@@ -152,6 +152,7 @@ static inline int32_t sysv_ret_void(SeCpu *c) {
 }
 
 /* JIT C ABI (from libbg3jit.a). */
+void    w64_jit_set_aot_bundle(const uint8_t *ptr, size_t len);
 int32_t w64_jit_init(uint64_t image_base, const uint8_t *image_bytes, size_t image_size, const char *cache_dir);
 int32_t w64_jit_add_image(uint64_t image_base, const uint8_t *image_bytes, size_t image_size);
 int32_t w64_jit_open_cache(const char *cache_dir);

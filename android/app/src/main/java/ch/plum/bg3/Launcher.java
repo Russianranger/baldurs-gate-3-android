@@ -30,6 +30,7 @@ public class Launcher extends Activity {
     private static final int REQ_DRIVER = 1003;
     private static final int REQ_IMPORT_SAVE = 1004;
     private static final int REQ_EXPORT_SAVE = 1005;
+    private static final int REQ_EXPORT_LOG = 1006;
 
     private TextView statusView;
     private TextView helpView;
@@ -44,6 +45,7 @@ public class Launcher extends Activity {
     private Button importDrvBtn;
     private Button removeDrvBtn;
     private Button copyLogBtn;
+    private Button exportLogBtn;
     private CustomDriverManager customDrivers;
     private ProgressBar progressBar;
     private RadioGroup resGroup;
@@ -135,7 +137,7 @@ public class Launcher extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText(getString(R.string.subtitle_lazy, BuildConfig.VERSION_NAME));
+        sub.setText(getString(BuildConfig.LAZY_JIT ? R.string.subtitle_lazy : R.string.subtitle_aot, BuildConfig.VERSION_NAME));
         sub.setTextColor(Color.parseColor("#B0A89E"));
         sub.setTextSize(14);
         sub.setPadding(0, 4, 0, 20);
@@ -240,6 +242,10 @@ public class Launcher extends Activity {
         copyLogBtn = makeButton(getString(R.string.btn_copy_log), "#2B2936");
         copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
         drvRow.addView(copyLogBtn);
+
+        exportLogBtn = makeButton(getString(R.string.btn_export_log), "#2B2936");
+        exportLogBtn.setOnClickListener(v -> exportDiagnosticLog());
+        drvRow.addView(exportLogBtn);
 
         LinearLayout perfRow = new LinearLayout(this);
         perfRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -364,30 +370,53 @@ public class Launcher extends Activity {
         }
     }
 
-    private void copyDiagnosticLog() {
+    private String buildDiagnosticHeader() {
         String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "?";
         String customInfo = customDrivers.hasInstalled()
                 ? (customDrivers.getName() + " (" + customDrivers.getPath() + ")")
                 : "none";
         String lastNative = readSmallFile(new File(userDir(this), "vk_driver_last.txt"), "(not started yet)").trim();
         String crash = readSmallFile(new File(userDir(this), "last_crash.log"), "").trim();
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int resMode = prefs.getInt(PREF_RES_MODE, 0);
+        String resStr = resMode == 2 ? "1080p" : (resMode == 1 ? "900p" : "720p");
+        int preset = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
+        String presetStr = preset == SaveManager.PRESET_BALANCED ? "Balanced"
+                : (preset == SaveManager.PRESET_CUSTOM ? "Custom" : "60 FPS Perf");
         StringBuilder sb = new StringBuilder();
         sb.append("=== BG3 Android Diagnostics ===\n");
-        sb.append("App: ").append(BuildConfig.VERSION_NAME).append(" (versionCode=").append(BuildConfig.VERSION_CODE).append(")\n");
+        sb.append("App: ").append(BuildConfig.VERSION_NAME)
+                .append(" (versionCode=").append(BuildConfig.VERSION_CODE)
+                .append(", mode=").append(BuildConfig.LAZY_JIT ? "Lazy JIT" : "AOT + Lazy JIT").append(")\n");
         sb.append("Device: ").append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL)
                 .append(" (Android ").append(android.os.Build.VERSION.RELEASE)
                 .append(", SDK ").append(android.os.Build.VERSION.SDK_INT)
                 .append(", ABI ").append(abi).append(")\n");
+        sb.append("Settings: res=").append(resStr).append(" | preset=").append(presetStr).append('\n');
         sb.append("Vulkan Driver Config: ").append(customDrivers.getMode()).append(" | Custom: ").append(customInfo).append('\n');
         sb.append("Vulkan Driver Last Active: ").append(lastNative).append('\n');
         if (!crash.isEmpty()) sb.append("Last Crash: ").append(crash).append('\n');
         sb.append("===============================\n");
-        sb.append(readLogTail100(new File(userDir(this), "runtime.log")));
+        return sb.toString();
+    }
+
+    private void copyDiagnosticLog() {
+        String header = buildDiagnosticHeader();
+        String body = LogExporter.readFilteredTail(new File(userDir(this), "runtime.log"), 100);
         android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("BG3 Android log", sb.toString()));
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("BG3 Android log", header + body));
         }
         statusView.setText(R.string.status_log_copied);
+    }
+
+    private void exportDiagnosticLog() {
+        Intent i = LogExporter.createExportIntent("bg3");
+        try {
+            startActivityForResult(i, REQ_EXPORT_LOG);
+        } catch (Exception e) {
+            statusView.setText(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage())));
+        }
     }
 
     private static String readSmallFile(File f, String fallback) {
@@ -471,6 +500,21 @@ public class Launcher extends Activity {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        if (req == REQ_EXPORT_LOG) {
+            final String hdr = buildDiagnosticHeader();
+            final File udir = userDir(this);
+            statusView.setText(R.string.status_log_exporting);
+            new Thread(() -> {
+                try {
+                    String content = LogExporter.buildFullExport(hdr, udir, "runtime.log");
+                    long n = LogExporter.writeToUri(getContentResolver(), uri, content);
+                    runOnUiThread(() -> statusView.setText(getString(R.string.status_log_exported, Math.max(1L, (n + 1023L) / 1024L))));
+                } catch (Exception e) {
+                    runOnUiThread(() -> statusView.setText(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage()))));
+                }
+            }, "log-export").start();
+            return;
+        }
         if (req == REQ_DRIVER) {
             statusView.setText(R.string.drv_importing);
             new Thread(() -> {

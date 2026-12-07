@@ -1,8 +1,10 @@
-# Baldur's Gate 3 for Android (Clean-Room Lazy JIT)
+# Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)
 
-An independent, **100% clean-room** on-device x86-64 → ARM64 **Cranelift Lazy JIT** runtime, native **Vulkan 1.3** bridge, **PulseAudio / ALSA → AAudio MMAP** audio engine, and bilingual (**English / German**) Android launcher for running your own Linux / Steam Deck copy of *Baldur's Gate 3* on high-memory Android handhelds and devices.
+*[Deutsche Version](README.de.md)*
 
-> **Legal Notice:** This repository contains **zero** copyrighted game binaries, assets, shaders, scripts, or lifted game code. You must supply your own legally acquired Linux / Steam Deck installation of *Baldur's Gate 3* (~148 GB).
+An independent, **100% clean-room Dual-Mode** Android (`arm64-v8a`) compatibility port (**Prebuilt Clean-Room Lazy JIT** + **Reproducible Self-Build ARM64 Dynarec AOT with Lazy-JIT Fallback**), direct native **Vulkan 1.3** bridge, **PulseAudio / ALSA → AAudio MMAP** audio engine, and bilingual (**English / German**) launcher for running your own Linux / Steam Deck copy of *Baldur's Gate 3* on high-memory Android handhelds and devices.
+
+> **Legal Notice:** This repository and its released Lazy-JIT APK contain **zero** copyrighted game binaries, assets, shaders, scripts, or lifted game code. You must supply your own legally acquired Linux / Steam Deck installation of *Baldur's Gate 3* (~148 GB).
 
 ---
 
@@ -10,22 +12,22 @@ An independent, **100% clean-room** on-device x86-64 → ARM64 **Cranelift Lazy 
 
 | Layer | Implementation |
 |---|---|
-| **On-Device Lazy JIT** (`jit/`) | Rust (`cranelift-codegen` + `iced-x86`), compiles x86-64 ELF64 functions (`bg3`, `libOsiris.so`, `libBink2x64.so`) lazily on first call using `.eh_frame` / `PT_GNU_EH_FRAME` unwind tables (374,589 FDEs), automatic hardware ARM64 `LDAR`/`STLR` TSO ordering on `LOCK`/atomic functions, and persistent ASLR-safe disk cache (`bg3jit-v2-*.bin`). |
-| **ELF64 + SysV ABI Runtime** (`runtime/`) | Loads `bg3`, `libOsiris.so`, and `libBink2x64.so` at fixed virtual addresses (`0x140000000`, `0x150000000`, `0x158000000`), resolves 320,407 dynamic relocations, bridges glibc/pthreads/TLS (`FS:` base), translates `MADV_FREE` → `MADV_DONTNEED` for `mimalloc` PSS reclaim, activates BG3's native handheld (`SteamDeck=1`) memory profile, and adapts x86-64 allocator hints to Android's 39-bit VA space. |
-| **Graphics** (`runtime/src/vk_bridge.c`) | Direct native **Vulkan 1.3** SysV → ARM64 bridge (`libvulkan.so`), translating `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtering Adreno 830 subgroup/FP16 quirks (`VK_EXT_subgroup_size_control`, `VK_KHR_shader_float16_int8`), capping reported unified VRAM to 6 GiB, and sanitizing swapchain presentation (`VK_SUBOPTIMAL_KHR`, resolution ceiling cap). |
+| **Dual-Mode Dynarec & JIT** (`jit/`) | Rust register-pinned **ARM64 Dynarec (`v15`)** + **Cranelift** fallback (`iced-x86`), 8-argument `fast_sysv` calls, direct hardware `BL`/`B` + ELF PLT chaining, automatic ARM64 `LDAR`/`STLR` TSO ordering + LSE atomics on `LOCK`/atomic functions, `.eh_frame` / `PT_GNU_EH_FRAME` decoding (374,589 FDEs), and persistent ASLR-safe disk cache (`bg3jit-v15-*.bin`). Supports both on-device **Lazy JIT** and host **Self-Build AOT (`bg3-aot`)** with seamless Lazy-JIT fallback. |
+| **ELF64 + SysV ABI Runtime** (`runtime/`) | Loads `bg3`, `libOsiris.so`, and `libBink2x64.so` at fixed virtual addresses (`0x140000000`, `0x150000000`, `0x158000000`), resolves 320,407 dynamic relocations, bridges glibc/pthreads/TLS (`FS:` base), 8-core thread pinning & 60 FPS pacer, translates `MADV_FREE` → `MADV_DONTNEED` for `mimalloc` PSS reclaim, activates BG3's native handheld (`SteamDeck=1`) memory profile, and adapts x86-64 allocator hints to Android's 39-bit VA space. |
+| **Graphics** (`runtime/src/vk_bridge.c`) | Direct native **Vulkan 1.3** SysV → ARM64 bridge (`libvulkan.so`) with `libadrenotools` custom Vulkan driver import (`.zip`/`.so`), translating `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtering Adreno 830 subgroup/FP16 quirks, capping reported unified VRAM to 6 GiB, and sanitizing swapchain presentation (`VK_SUBOPTIMAL_KHR`, 720p/900p/1080p cap). |
 | **Audio** (`runtime/src/pulse_bridge.c`, `alsa_bridge.c`) | In-process PulseAudio (`libpulse.so.0`) + ALSA (`libasound.so.2`) bridges streaming Wwise 48 kHz stereo float32 audio directly into a lock-free **AAudio MMAP** (`AAUDIO_PERFORMANCE_MODE_LOW_LATENCY`, `nice -16`) ring buffer. |
 | **Input & Windowing** (`runtime/src/sdl2_bridge.c`, `android/`) | Full 71-function SDL2 ABI bridge with native hardware gamepad support (`SDL_CONTROLLERDEVICEADDED`, sticks, triggers, D-pad, face/shoulder buttons), touch-to-mouse support, and an automatic translucent virtual pad that hides automatically when a physical controller is detected. |
-| **Launcher** (`android/`) | Bilingual **EN / DE** Android launcher with resolution selector (720p / 900p / 1080p), folder / ZIP64 data importer, and one-tap JIT cache management. |
+| **Launcher** (`android/`) | Bilingual **EN / DE** Android launcher with resolution selector (720p / 900p / 1080p), 60 FPS / Balanced / Custom presets, Savegame Import/Export (`.lsv`/`.zip`), Custom Vulkan Driver Import (`.zip`/`.so`), folder / ZIP64 data importer, one-tap JIT cache management, **Copy Log**, and **Export Log (GitHub)** via Android SAF. |
 
 ---
 
-## Verified Hardware Performance (AYN Odin 3)
+## Verified Hardware Performance (AYN Odin 3 · `v0.2.0` / `v15` Dynarec)
 
-Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, 1280×720 Vulkan 1.3):
+Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, `1280×720`, Vulkan 1.3):
 
-- **Main Menu (Baldur's Gate City & Bhaal Temple):** locked **30.0 FPS**, ~2.7 GB PSS (~530 MB Graphics)
-- **Live 3D Nautiloid Gameplay (`TUT_Avernus_C`):** **24–30 FPS**, **4.0–4.6 GB PSS** (~1.3 GB Graphics), **38–39 °C** battery temp
-- **Audio:** 48 kHz stereo float32 via in-process PulseAudio → **AAudio MMAP** (`0` underruns across 29,000+ audio blocks)
+- **3D Main Menu:** locked **60.0 FPS** (`16.7 ms` frame time, `4 ms` active CPU work, **81 % user CPU / 692 % idle**, **48 % GPU**)
+- **Act 3 Baldur's Gate Lower City (heavily modded save, 99 active mods, 6 party + 2 summons):** **51.1–52.9 FPS** live (**54.5 FPS** paused), **67–70 % GPU load** (`wait=0.0 ms`), **359–392 % total user CPU / 362–396 % idle** across 8 cores, **99.81 % Dynarec coverage** over `165,744` compiled functions
+- **Audio:** 48 kHz stereo float32 via in-process PulseAudio → **AAudio MMAP** (`0` underruns)
 - **Controls:** Seamless automatic switching between native **Xbox / Steam Deck Controller UI** (radial action wheels, sticks, triggers, buttons) and **Touch-to-Mouse PC Hotbar UI**
 
 | Launcher (EN / DE) | Main Menu (Controller UI) |
@@ -54,23 +56,37 @@ Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 2
    - **Choose Folder** in the launcher
    - **Choose Data Pack (ZIP / ZIP64)** in the launcher
    - Direct USB copy to `/sdcard/Android/data/ch.plum.bg3/files/game/`
-3. Select your render resolution cap (`720p`, `900p`, or `1080p`) and tap **Play**.
+3. Select your render resolution cap (`720p`, `900p`, or `1080p`) and preset, then tap **Play**.
 
 ---
 
-## Building from Source
+## Building from Source (Dual-Mode)
 
-```bash
-# 1. Build the Rust Cranelift Lazy JIT static library for arm64-v8a
-cd jit
-cargo build --release --target aarch64-linux-android
+Requires Docker (Linux, macOS, or Windows via WSL2 / Git Bash).
 
-# 2. Build libbg3port.so and the Android APK
-cd ..
-./tools/build_android.sh
+### Option A: Clean-Room Lazy JIT APK (zero game files needed at build time)
+
+```sh
+./build.sh --lazy
 ```
 
-Sign release builds by setting `BG3_KEYSTORE`, `BG3_KEYSTORE_PASSWORD`, `BG3_KEY_ALIAS`, and `BG3_KEY_PASSWORD`.
+Produces `out/baldurs-gate-3-android-<version>.apk` + `out/SHA256SUMS.txt` (`0` game-derived symbols or bytes).
+
+### Option B: Self-Build AOT APK (ARM64 Dynarec `v15` + Lazy-JIT fallback, from your own PC copy)
+
+Pass your Linux / Steam Deck *Baldur's Gate 3* installation folder (containing `bin/bg3`, `bin/libOsiris.so`, `bin/libBink2x64.so`) or `bin/bg3` directly. Your game files are mounted read-only inside Docker and never modified or committed:
+
+```sh
+./build.sh "/path/to/Baldurs Gate 3"
+# or directly:
+./build.sh "/path/to/Baldurs Gate 3/bin/bg3"
+```
+
+On Windows (WSL2), pass the `/mnt/c/...` path inside your WSL2 shell (for example `./build.sh "/mnt/c/Games/Baldurs Gate 3 Linux"`).
+
+`tools/build_android.sh` runs `bg3-aot` across all host CPU cores to cross-compile the ELF64 binaries using BG3's register-pinned ARM64 Dynarec (`v15`) with Cranelift fallback (`build/aot/bg3_aot_arm64.bin`), links the AOT bundle into `libbg3port.so` alongside the Lazy-JIT fallback, and produces `out/baldurs-gate-3-android-<version>-aot.apk` + `out/SHA256SUMS.txt`.
+
+Sign release builds by setting `BG3_KEYSTORE`, `BG3_KEYSTORE_PASSWORD`, `BG3_KEY_ALIAS`, and `BG3_KEY_PASSWORD`. Lower RAM? Use `JOBS=4 ./build.sh ...`.
 
 ---
 
@@ -82,4 +98,4 @@ Run the automated IP, binary, and privacy audit before committing:
 python3 scripts/audit-clean-tree.py
 ```
 
-See [README.de.md](README.de.md) for the German guide and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for open-source licenses.
+See [README.de.md](README.de.md) for the German guide, [CHANGELOG.md](CHANGELOG.md) for release history, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for open-source licenses.

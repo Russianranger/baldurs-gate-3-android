@@ -418,8 +418,20 @@ int bg3_elf_load_all(const char *bin_dir, const char *cache_dir) {
         relocate_image(&g_images[i]);
     }
     bg3_sync_trampolines_to_jit();
-    if (cache_dir && cache_dir[0] && g_images[0].base == 0x140000000ULL) {
-        w64_jit_open_cache(cache_dir);
+    {
+        extern const uint8_t bg3_aot_bundle_start[] __attribute__((weak));
+        extern const uint8_t bg3_aot_bundle_end[]   __attribute__((weak));
+        int has_aot = 0;
+        if (bg3_aot_bundle_start && bg3_aot_bundle_end && bg3_aot_bundle_end > bg3_aot_bundle_start) {
+            size_t aot_len = (size_t)(bg3_aot_bundle_end - bg3_aot_bundle_start);
+            w64_jit_set_aot_bundle(bg3_aot_bundle_start, aot_len);
+            has_aot = 1;
+            LOGI("Linked ARM64 AOT bundle detected (%.1f MiB) with Lazy-JIT fallback",
+                 aot_len / (1024.0 * 1024.0));
+        }
+        if (((cache_dir && cache_dir[0]) || has_aot) && g_images[0].base == 0x140000000ULL) {
+            w64_jit_open_cache(cache_dir ? cache_dir : "");
+        }
     }
     return 0;
 }

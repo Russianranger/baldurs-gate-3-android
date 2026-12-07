@@ -20,8 +20,21 @@ use crate::cpu::*;
 use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+
+static AOT_BUNDLE_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+static AOT_BUNDLE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn aot_bundle_slice() -> Option<&'static [u8]> {
+    let ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
+    let len = AOT_BUNDLE_LEN.load(Ordering::Acquire);
+    if !ptr.is_null() && len >= 24 {
+        Some(core::slice::from_raw_parts(ptr, len))
+    } else {
+        None
+    }
+}
 
 #[allow(dead_code)]
 fn dynarec_disabled() -> bool {
@@ -532,15 +545,25 @@ pub unsafe extern "C" fn w64_jit_init(
     0
 }
 
+/// Register an optional precompiled ARM64 AOT bundle linked into `libbg3port.so`
+/// (present only in Self-Build AOT APKs; NULL in clean-room Lazy-JIT APKs).
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_set_aot_bundle(ptr: *const u8, len: usize) {
+    AOT_BUNDLE_PTR.store(ptr as *mut u8, Ordering::Release);
+    AOT_BUNDLE_LEN.store(len, Ordering::Release);
+}
+
 /// Deferred cache open/load (called after ELF relocations + `w64_jit_register_fast_sysv` so
 /// Pass 2 can patch BOTH Dynarec-to-Dynarec calls AND ELF PLT -> `fast_sysv_wrapper` calls!).
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_open_cache(cache_dir: *const c_char) -> i32 {
-    if cache_dir.is_null() {
-        return 0;
-    }
-    let cache_dir_str = CStr::from_ptr(cache_dir).to_str().unwrap_or("");
-    if cache_dir_str.is_empty() {
+    let cache_dir_str = if !cache_dir.is_null() {
+        CStr::from_ptr(cache_dir).to_str().unwrap_or("")
+    } else {
+        ""
+    };
+    let aot = aot_bundle_slice();
+    if cache_dir_str.is_empty() && aot.is_none() {
         return 0;
     }
     let eng = engine();
@@ -548,10 +571,11 @@ pub unsafe extern "C" fn w64_jit_open_cache(cache_dir: *const c_char) -> i32 {
     if pe_sha16.is_empty() || pe_size == 0 {
         return -1;
     }
-    let (dc, loaded) = DiskCache::open_and_load(
+    let (dc, loaded) = DiskCache::open_and_load_with_aot(
         cache_dir_str,
         &pe_sha16,
         pe_size,
+        aot,
         &eng.arena,
         &eng.nt_table,
         |tva| {

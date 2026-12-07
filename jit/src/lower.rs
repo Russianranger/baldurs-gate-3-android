@@ -320,7 +320,7 @@ pub fn aarch64_has_lse() -> bool {
 /// Compute whether a function should use ARM64 LDAR/STLR TSO for ordinary loads/stores
 /// (compact synchronization primitives / lock-free helpers).
 #[allow(dead_code)]
-pub(crate) fn function_needs_arm_tso(decoded: &DecodedFunction) -> bool {
+pub fn function_needs_arm_tso(decoded: &DecodedFunction) -> bool {
     if arm_tso_disabled() {
         return false;
     }

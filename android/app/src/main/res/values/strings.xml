@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Baldur\'s Gate 3</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT for Android (v%1$s · Vulkan 1.3)</string>
+    <string name="subtitle_aot">Self-Build ARM64 AOT + Lazy JIT for Android (v%1$s · Vulkan 1.3)</string>
     <string name="btn_play">Play</string>
     <string name="btn_import_folder">Choose Folder</string>
     <string name="btn_import_pack">Choose Data Pack (ZIP)</string>
@@ -45,7 +46,11 @@
     <string name="drv_err_not_arm64">Driver library is not a valid 64-bit ARM64 (arm64-v8a) ELF binary.</string>
     <string name="drv_err_read">Could not import driver: %1$s</string>
     <string name="btn_copy_log">Copy Log (100 Lines)</string>
+    <string name="btn_export_log">Export Log (GitHub)</string>
     <string name="status_log_copied">Diagnostic header and last 100 log lines copied to clipboard.</string>
+    <string name="status_log_exporting">Exporting log …</string>
+    <string name="status_log_exported">Log exported for GitHub (%1$d KB).</string>
+    <string name="status_log_export_failed">Could not export log: %1$s</string>
     <string name="btn_perf_preset">Preset: %1$s</string>
     <string name="preset_perf_60">60 FPS Performance</string>
     <string name="preset_balanced">Balanced</string>
