@@ -25,6 +25,7 @@ public final class SaveManager {
     public static final int PRESET_PERF_60 = 0;
     public static final int PRESET_BALANCED = 1;
     public static final int PRESET_CUSTOM = 2;
+    public static final int PRESET_NATIVE_NO_FSR = 3;
 
     private SaveManager() {}
 
@@ -104,8 +105,8 @@ public final class SaveManager {
         putInt(entries, "FrameCapFPS", 60);
         putInt(entries, "VSync", 0);
 
-        if (preset == PRESET_PERF_60) {
-            // Act 3 60-FPS handheld preset (BG3 Patch 8 uses inverted quality indices: 0=Ultra/High, 2/3=Low).
+        if (preset == PRESET_PERF_60 || preset == PRESET_NATIVE_NO_FSR) {
+            // Act 3 handheld preset (BG3 Patch 8 uses inverted quality indices: 0=Ultra/High, 2/3=Low).
             // Verified directly against BG3's own "Low" preset output in graphicSettings.lsx.
             putStr(entries, "CurrentSettings", "Low");
             putInt(entries, "DynamicCrowds", 0);
@@ -128,8 +129,12 @@ public final class SaveManager {
             putInt(entries, "AntiAliasing", 0);
             putInt(entries, "CASEnabled", 0);
             putInt(entries, "TripleBuffering", 0);
-            putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
+            if (preset == PRESET_NATIVE_NO_FSR) {
+                putInt(entries, "ResolutionUpscaleType", 0); // Native resolution, no FSR upscaling
+            } else {
+                putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
+                putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
+            }
         } else if (preset == PRESET_BALANCED) {
             putStr(entries, "CurrentSettings", "Medium");
             putInt(entries, "DynamicCrowds", 0);

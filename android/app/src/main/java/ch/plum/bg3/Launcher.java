@@ -24,7 +24,7 @@ import java.util.Locale;
 public class Launcher extends Activity {
     public static final String PREFS = "bg3_prefs";
     public static final String PREF_RES_MODE = "res_mode"; // 0=720p, 1=900p, 2=1080p
-    public static final String PREF_PERF_PRESET = "perf_preset"; // 0=60fps, 1=balanced, 2=custom
+    public static final String PREF_PERF_PRESET = "perf_preset"; // 0=60fps, 1=balanced, 2=custom, 3=native_no_fsr
     private static final int REQ_FOLDER = 1001;
     private static final int REQ_ZIP = 1002;
     private static final int REQ_DRIVER = 1003;
@@ -243,10 +243,6 @@ public class Launcher extends Activity {
         copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
         drvRow.addView(copyLogBtn);
 
-        exportLogBtn = makeButton(getString(R.string.btn_export_log), "#2B2936");
-        exportLogBtn.setOnClickListener(v -> exportDiagnosticLog());
-        drvRow.addView(exportLogBtn);
-
         LinearLayout perfRow = new LinearLayout(this);
         perfRow.setOrientation(LinearLayout.HORIZONTAL);
         perfRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -275,6 +271,10 @@ public class Launcher extends Activity {
             startActivityForResult(i, REQ_EXPORT_SAVE);
         });
         perfRow.addView(exportSaveBtn);
+
+        exportLogBtn = makeButton(getString(R.string.btn_export_log), "#2B2936");
+        exportLogBtn.setOnClickListener(v -> exportDiagnosticLog());
+        perfRow.addView(exportLogBtn);
 
         updateDriverControls();
         updatePresetButton();
@@ -334,7 +334,8 @@ public class Launcher extends Activity {
         if (presetBtn == null) return;
         int p = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
         String label;
-        if (p == SaveManager.PRESET_BALANCED) label = getString(R.string.preset_balanced);
+        if (p == SaveManager.PRESET_NATIVE_NO_FSR) label = getString(R.string.preset_native_no_fsr);
+        else if (p == SaveManager.PRESET_BALANCED) label = getString(R.string.preset_balanced);
         else if (p == SaveManager.PRESET_CUSTOM) label = getString(R.string.preset_custom);
         else label = getString(R.string.preset_perf_60);
         presetBtn.setText(getString(R.string.btn_perf_preset, label));
@@ -343,7 +344,15 @@ public class Launcher extends Activity {
     private void cyclePerfPreset() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         int cur = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
-        int next = (cur + 1) % 3;
+        int[] order = {
+                SaveManager.PRESET_PERF_60,
+                SaveManager.PRESET_NATIVE_NO_FSR,
+                SaveManager.PRESET_BALANCED,
+                SaveManager.PRESET_CUSTOM
+        };
+        int idx = 0;
+        for (int i = 0; i < order.length; i++) if (order[i] == cur) idx = i;
+        int next = order[(idx + 1) % order.length];
         prefs.edit().putInt(PREF_PERF_PRESET, next).apply();
         updatePresetButton();
     }
@@ -381,8 +390,9 @@ public class Launcher extends Activity {
         int resMode = prefs.getInt(PREF_RES_MODE, 0);
         String resStr = resMode == 2 ? "1080p" : (resMode == 1 ? "900p" : "720p");
         int preset = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
-        String presetStr = preset == SaveManager.PRESET_BALANCED ? "Balanced"
-                : (preset == SaveManager.PRESET_CUSTOM ? "Custom" : "60 FPS Perf");
+        String presetStr = preset == SaveManager.PRESET_NATIVE_NO_FSR ? "Native (No FSR)"
+                : (preset == SaveManager.PRESET_BALANCED ? "Balanced"
+                : (preset == SaveManager.PRESET_CUSTOM ? "Custom" : "60 FPS Perf"));
         StringBuilder sb = new StringBuilder();
         sb.append("=== BG3 Android Diagnostics ===\n");
         sb.append("App: ").append(BuildConfig.VERSION_NAME)

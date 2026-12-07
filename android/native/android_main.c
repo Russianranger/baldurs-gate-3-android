@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -347,6 +348,23 @@ JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeStart(
     if (already) return;
 
     g_bg3_should_quit = 0;
+    {
+        char prop_env[PROP_VALUE_MAX];
+        memset(prop_env, 0, sizeof(prop_env));
+        int plen = __system_property_get("debug.bg3.env", prop_env);
+        if (plen > 0) {
+            LOGI("debug.bg3.env=%s", prop_env);
+            char *savep = NULL;
+            for (char *tok = strtok_r(prop_env, ";, ", &savep); tok; tok = strtok_r(NULL, ";, ", &savep)) {
+                char *eq = strchr(tok, '=');
+                if (eq && eq > tok) {
+                    *eq = '\0';
+                    setenv(tok, eq + 1, 1);
+                    LOGI("prop env %s=%s", tok, eq + 1);
+                }
+            }
+        }
+    }
     LaunchParams *lp = (LaunchParams *)calloc(1, sizeof(LaunchParams));
     const char *gd = (*env)->GetStringUTFChars(env, jGameDir, NULL);
     const char *ud = (*env)->GetStringUTFChars(env, jUserDir, NULL);

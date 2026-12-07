@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.bg3"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.1"
+        versionCode = 6
+        versionName = "0.2.2"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("BG3_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -24,6 +24,8 @@ android {
             storePassword = System.getenv("BG3_KEYSTORE_PASSWORD")
             keyAlias = System.getenv("BG3_KEY_ALIAS")
             keyPassword = System.getenv("BG3_KEY_PASSWORD")
+            enableV2Signing = true
+            enableV3Signing = true
             enableV4Signing = false
         }
     }

@@ -139,6 +139,18 @@ else
   OUT_APK="$ROOT/out/baldurs-gate-3-android-$VER-aot.apk"
 fi
 cp "$ROOT/android/app/build/outputs/apk/release/"*.apk "$OUT_APK"
+if [ -n "${BG3_KEYSTORE:-}" ] && [ -f "$BG3_KEYSTORE" ]; then
+  "$SDK/build-tools/35.0.0/apksigner" sign \
+    --ks "$BG3_KEYSTORE" \
+    --ks-pass "pass:${BG3_KEYSTORE_PASSWORD:-}" \
+    --ks-key-alias "${BG3_KEY_ALIAS:-}" \
+    --key-pass "pass:${BG3_KEY_PASSWORD:-}" \
+    --v1-signing-enabled false \
+    --v2-signing-enabled true \
+    --v3-signing-enabled true \
+    --v4-signing-enabled false \
+    "$OUT_APK"
+fi
 (cd "$ROOT/out" && sha256sum "$(basename "$OUT_APK")" > SHA256SUMS.txt)
 ls -lh "$OUT_APK"
 cat "$ROOT/out/SHA256SUMS.txt"

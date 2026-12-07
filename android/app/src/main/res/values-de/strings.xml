@@ -53,6 +53,7 @@
     <string name="status_log_export_failed">Log konnte nicht exportiert werden: %1$s</string>
     <string name="btn_perf_preset">Profil: %1$s</string>
     <string name="preset_perf_60">60 FPS Leistung</string>
+    <string name="preset_native_no_fsr">Nativ (Ohne FSR)</string>
     <string name="preset_balanced">Ausgewogen</string>
     <string name="preset_custom">Eigene (Im Spiel)</string>
     <string name="btn_import_save">Save importieren (.lsv/.zip)</string>

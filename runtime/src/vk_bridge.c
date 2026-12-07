@@ -339,16 +339,1301 @@ static int32_t vk_custom_CreateInstance(SeCpu *c, void *ctx) {
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
 
-/* Filter problematic Adreno compute/subgroup extensions on Android so BG3 uses standard FP32 paths. */
+/* Filter problematic Adreno compute/subgroup extensions on Android so BG3 uses standard FP32 paths.
+ * BG3_ALLOW_FP16=1 / BG3_ALLOW_SUBGRP=1 allow benchmarking native Adreno FP16 & subgroup control. */
 static int is_blocked_dev_ext(const char *name) {
 #ifdef __ANDROID__
     if (!name) return 1;
-    if (strcmp(name, "VK_EXT_subgroup_size_control") == 0) return 1;
-    if (strcmp(name, "VK_KHR_shader_float16_int8") == 0) return 1;
+    if (strcmp(name, "VK_EXT_subgroup_size_control") == 0) {
+        const char *e = getenv("BG3_ALLOW_SUBGRP");
+        return !(e && e[0] == '1');
+    }
+    if (strcmp(name, "VK_KHR_shader_float16_int8") == 0) {
+        const char *e = getenv("BG3_ALLOW_FP16");
+        return !(e && e[0] == '1');
+    }
 #else
     (void)name;
 #endif
     return 0;
+}
+
+/* ============================================================================
+ * Hardware Vulkan GPU Pass Profiler (enabled only when BG3_VK_PROFILE=1)
+ * Uses core Vulkan 1.2/1.3 timestamp queries + host reset for exact Adreno
+ * microsecond pass/dispatch breakdown without pipeline stalls.
+ * ============================================================================ */
+#define PROF_MAX_SLOTS 2048
+#define PROF_MAX_RECS  1024
+#define PROF_HT_SIZE   4096
+#define PROF_HT_MASK   (PROF_HT_SIZE - 1)
+
+typedef struct ProfRPInfo {
+    uint64_t handle;
+    uint64_t load_rp; /* Cloned LOAD-op render pass for temporal shadow cascade reuse */
+    uint32_t att_cnt;
+    uint32_t fmts[8];
+    uint8_t load_ops[8];
+    uint8_t store_ops[8];
+    uint8_t depth_idx;
+} ProfRPInfo;
+
+typedef struct ProfFBInfo {
+    uint64_t handle;
+    uint64_t rp;
+    uint32_t w, h;
+} ProfFBInfo;
+
+typedef struct ProfCBInfo {
+    uint64_t handle;
+    uint32_t level;
+    int32_t open_rec;
+    uint32_t cur_draws;
+    uint32_t cur_cpipe;
+    uint8_t skip_draws;
+    uint8_t in_zpre_rp;
+    uint8_t skip_gpipe;
+    uint8_t is_vt_cpipe;
+} ProfCBInfo;
+
+typedef struct ProfPipeInfo {
+    uint64_t handle;
+    uint32_t id;
+} ProfPipeInfo;
+
+typedef struct ProfShaderInfo {
+    uint64_t handle;
+    uint32_t exec_model;
+    uint32_t wg_x, wg_y, wg_z;
+    uint32_t bytes;
+    uint32_t falu;
+    uint32_t tex;
+    uint32_t imgw;
+    uint32_t fp16_dec;
+} ProfShaderInfo;
+
+typedef struct ProfRec {
+    uint32_t slot;
+    uint32_t draws;
+    uint32_t kind; /* 1=RP, 2=DRP, 3=DISP, 4=DISPI */
+    uint32_t a, b, c;
+    char desc[64];
+} ProfRec;
+
+static int g_prof_on = -1;
+static int g_vrs_mode = -1;     /* BG3_VRS: 0=off, 1=2x1, 2=2x2 (Android default=2 when supported) */
+static int g_shad_mode = -1;    /* BG3_SHAD: 0=off, 1=staggered 2/4, 2=aggressive 3/3 (Android default=2) */
+static int g_skip_vel = -1;     /* BG3_SKIP_VEL: 0=off (default=0 for FSR2/TAA safety), 1=skip 1080p velocity draws */
+static int g_ubwc_opt = -1;     /* BG3_UBWC: 0=off, 1=G-Buffer UBWC + RO-depth DONT_CARE (Android default=1) */
+static int g_vt_amort = -1;     /* BG3_VT_AMORT: 0=off, 1=amortize heavy VT feedback compute 1/3 frames (Android default=1) */
+static PFN_vkCmdSetFragmentShadingRateKHR g_vrs_cmd = NULL;
+static uint64_t g_frame_idx = 0;
+static uint32_t g_frame_shad_cs_idx = 0;
+static uint32_t g_frame_shad_ls_idx = 0;
+static uint32_t g_frame_shad_pt_idx = 0;
+static uint32_t g_cpipe_next_id = 1;
+static ProfPipeInfo g_prof_cpipes[PROF_HT_SIZE];
+static ProfShaderInfo g_prof_shaders[PROF_HT_SIZE];
+#define ZPRE_HT_SIZE 16384
+#define ZPRE_HT_MASK (ZPRE_HT_SIZE - 1)
+static uint64_t g_discard_shaders[ZPRE_HT_SIZE];
+static uint64_t g_zpre_skip_pipes[ZPRE_HT_SIZE];
+static uint64_t g_vt_amort_pipes[ZPRE_HT_SIZE];
+
+static VkDevice g_prof_dev = VK_NULL_HANDLE;
+static VkQueryPool g_prof_pool = VK_NULL_HANDLE;
+static float g_prof_ts_period = 1.0f;
+static PFN_vkCmdWriteTimestamp g_prof_cmd_ts = NULL;
+static PFN_vkResetQueryPool g_prof_reset_qp = NULL;
+static PFN_vkGetQueryPoolResults g_prof_get_qpr = NULL;
+static volatile int g_prof_state = 0; /* 0=idle, 1=capturing, 2=wait_readback */
+static int g_prof_wait_frames = 0;
+static uint32_t g_prof_slot = 0;
+static uint32_t g_prof_rec_cnt = 0;
+static ProfRec g_prof_recs[PROF_MAX_RECS];
+static ProfRPInfo g_prof_rps[PROF_HT_SIZE];
+static ProfFBInfo g_prof_fbs[PROF_HT_SIZE];
+static ProfCBInfo g_prof_cbs[PROF_HT_SIZE];
+static pthread_mutex_t g_prof_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t g_pf_rp = 0, g_pf_drp = 0, g_pf_draw = 0, g_pf_drawidx = 0;
+static uint64_t g_pf_drawind = 0, g_pf_disp = 0, g_pf_dispi = 0, g_pf_bar = 0;
+
+static int g_half_fog = -1;     /* BG3_HALF_FOG: 0=off, 1=run 3D fog froxels (20x12x32, 7x4x12) every 2nd frame */
+static int g_no_zpre = -1;      /* BG3_NO_ZPRE: 0=off, 1=skip redundant Depth Prepass on Adreno LRZ */
+static VkCompareOp g_zpre_cmp_op = VK_COMPARE_OP_GREATER_OR_EQUAL;
+static uint32_t g_zpre_log_cnt = 0;
+static uint32_t g_gbuf_log_cnt = 0;
+static uint32_t g_gbuf_patched = 0;
+static int g_cp_opt_init = 0;
+static uint32_t g_skip_cp[8];
+static int g_skip_cp_cnt = 0;
+static uint32_t g_half_cp[8];
+static int g_half_cp_cnt = 0;
+
+static inline int vk_prof_enabled(void) {
+    if (g_prof_on < 0) {
+        const char *e = getenv("BG3_VK_PROFILE");
+        g_prof_on = (e && e[0]) ? atoi(e) : 0;
+    }
+    return g_prof_on;
+}
+
+static inline int vk_half_fog_enabled(void) {
+    if (g_half_fog < 0) {
+        const char *e = getenv("BG3_HALF_FOG");
+#ifdef __ANDROID__
+        g_half_fog = (e && e[0]) ? atoi(e) : 1;
+#else
+        g_half_fog = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return g_half_fog;
+}
+
+static inline int vk_no_zpre_enabled(void) {
+    if (g_no_zpre < 0) {
+        const char *e = getenv("BG3_NO_ZPRE");
+#ifdef __ANDROID__
+        g_no_zpre = (e && e[0]) ? atoi(e) : 1;
+#else
+        g_no_zpre = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return g_no_zpre;
+}
+
+static inline int vk_vt_amort_enabled(void) {
+    if (g_vt_amort < 0) {
+        const char *e = getenv("BG3_VT_AMORT");
+#ifdef __ANDROID__
+        g_vt_amort = (e && e[0]) ? atoi(e) : 1;
+#else
+        g_vt_amort = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return g_vt_amort;
+}
+
+static void vk_init_cp_lists(void) {
+    if (g_cp_opt_init) return;
+    g_cp_opt_init = 1;
+    const char *s = getenv("BG3_SKIP_CP");
+    while (s && *s && g_skip_cp_cnt < 8) {
+        uint32_t v = (uint32_t)strtoul(s, (char **)&s, 10);
+        if (v > 0) g_skip_cp[g_skip_cp_cnt++] = v;
+        while (*s == ',' || *s == ' ') s++;
+    }
+    const char *h = getenv("BG3_HALF_CP");
+    while (h && *h && g_half_cp_cnt < 8) {
+        uint32_t v = (uint32_t)strtoul(h, (char **)&h, 10);
+        if (v > 0) g_half_cp[g_half_cp_cnt++] = v;
+        while (*h == ',' || *h == ' ') h++;
+    }
+}
+
+static inline int vk_cp_opt_active(void) {
+    vk_init_cp_lists();
+    return g_skip_cp_cnt > 0 || g_half_cp_cnt > 0;
+}
+
+static inline int vk_cp_in_list(uint32_t id, const uint32_t *lst, int cnt) {
+    for (int i = 0; i < cnt; i++) if (lst[i] == id) return 1;
+    return 0;
+}
+
+static inline int vk_vrs_mode(void) {
+    if (g_vrs_mode < 0) {
+        const char *e = getenv("BG3_VRS");
+#ifdef __ANDROID__
+        g_vrs_mode = (e && e[0]) ? atoi(e) : 2;
+#else
+        g_vrs_mode = (e && e[0]) ? atoi(e) : 0;
+#endif
+    }
+    return g_vrs_mode;
+}
+
+static inline int vk_shad_mode(void) {
+    if (g_shad_mode < 0) {
+        const char *e = getenv("BG3_SHAD");
+#ifdef __ANDROID__
+        g_shad_mode = (e && e[0]) ? atoi(e) : 2;
+#else
+        g_shad_mode = (e && e[0]) ? atoi(e) : 0;
+#endif
+    }
+    return g_shad_mode;
+}
+
+static inline int vk_skip_vel_enabled(void) {
+    if (g_skip_vel < 0) {
+        const char *e = getenv("BG3_SKIP_VEL");
+        g_skip_vel = (e && e[0] == '1') ? 1 : 0;
+    }
+    return g_skip_vel;
+}
+
+static inline int vk_ubwc_enabled(void) {
+    if (g_ubwc_opt < 0) {
+        const char *e = getenv("BG3_UBWC");
+#ifdef __ANDROID__
+        g_ubwc_opt = (e && e[0]) ? atoi(e) : 1;
+#else
+        g_ubwc_opt = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return g_ubwc_opt;
+}
+
+static inline int vk_hooks_active(void) {
+    return vk_prof_enabled() || vk_vrs_mode() > 0 || vk_shad_mode() > 0 ||
+           vk_skip_vel_enabled() || vk_no_zpre_enabled() || vk_ubwc_enabled();
+}
+
+static inline uint32_t prof_hash(uint64_t h);
+static uint32_t prof_get_cpipe_id(uint64_t pipe);
+
+static void prof_store_shader(const ProfShaderInfo *si) {
+    if (!si || !si->handle) return;
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = prof_hash(si->handle);
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfShaderInfo *e = &g_prof_shaders[(idx + i) & PROF_HT_MASK];
+        if (e->handle == si->handle || e->handle == 0) {
+            *e = *si;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+}
+
+static void zpre_set_insert(uint64_t *ht, uint64_t h) {
+    if (!h) return;
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = (uint32_t)((h ^ (h >> 33)) * 0xff51afd7ed558ccdULL >> 50) & ZPRE_HT_MASK;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint64_t *slot = &ht[(idx + i) & ZPRE_HT_MASK];
+        if (*slot == h || *slot == 0) { *slot = h; break; }
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+}
+
+static int zpre_set_has(const uint64_t *ht, uint64_t h) {
+    if (!h) return 0;
+    uint32_t idx = (uint32_t)((h ^ (h >> 33)) * 0xff51afd7ed558ccdULL >> 50) & ZPRE_HT_MASK;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint64_t v = __atomic_load_n(&ht[(idx + i) & ZPRE_HT_MASK], __ATOMIC_RELAXED);
+        if (v == h) return 1;
+        if (v == 0) return 0;
+    }
+    return 0;
+}
+
+static int prof_lookup_shader(uint64_t h, ProfShaderInfo *out) {
+    if (!h) return 0;
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = prof_hash(h);
+    int ok = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfShaderInfo *e = &g_prof_shaders[(idx + i) & PROF_HT_MASK];
+        if (e->handle == h) { *out = *e; ok = 1; break; }
+        if (e->handle == 0) break;
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+    return ok;
+}
+
+static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
+    PFN_vkCreateShaderModule fn = (PFN_vkCreateShaderModule)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkShaderModuleCreateInfo *in = (const VkShaderModuleCreateInfo *)(uintptr_t)SYSV_ARG1(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
+    VkShaderModule *out = (VkShaderModule *)(uintptr_t)SYSV_ARG3(c);
+    VkResult r = fn(dev, in, al, out);
+    if (r != VK_SUCCESS || !in || !in->pCode || in->codeSize < 20 || (in->codeSize & 3) != 0 || !out || !*out) {
+        return sysv_ret(c, (uint64_t)(int64_t)r);
+    }
+
+    const uint32_t *words = in->pCode;
+    uint32_t nwords = (uint32_t)(in->codeSize >> 2);
+    if (words[0] != 0x07230203u) {
+        return sysv_ret(c, (uint64_t)(int64_t)r);
+    }
+    ProfShaderInfo si;
+    memset(&si, 0, sizeof(si));
+    si.exec_model = 0xffffffffu;
+    si.bytes = (uint32_t)in->codeSize;
+    int in_fn = 0;
+    int has_discard = 0;
+
+    for (uint32_t pos = 5; pos < nwords; ) {
+        uint32_t w = words[pos];
+        uint32_t wc = w >> 16;
+        uint32_t op = w & 0xffffu;
+        if (wc == 0 || pos + wc > nwords) break;
+        if (op == 15 && wc >= 3) {
+            si.exec_model = words[pos + 1];
+        } else if (op == 16 && wc >= 6 && words[pos + 2] == 17) {
+            si.wg_x = words[pos + 3];
+            si.wg_y = words[pos + 4];
+            si.wg_z = words[pos + 5];
+        } else if (op == 54) {
+            in_fn = 1;
+        } else if (in_fn) {
+            switch (op) {
+                case 127: case 129: case 131: case 133: case 136: case 142: case 148:
+                    si.falu++;
+                    break;
+                case 87: case 88: case 89: case 90: case 95: case 98:
+                    si.tex++;
+                    break;
+                case 99:
+                    si.imgw++;
+                    break;
+                case 252: /* OpKill */
+                case 238: /* OpDemoteToHelperInvocation */
+                    has_discard = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        pos += wc;
+    }
+
+    if (si.exec_model == 5 && (vk_prof_enabled() || vk_vt_amort_enabled())) {
+        si.handle = (uint64_t)(uintptr_t)*out;
+        prof_store_shader(&si);
+    }
+    if (has_discard && si.exec_model == 4) {
+        zpre_set_insert(g_discard_shaders, (uint64_t)(uintptr_t)*out);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_opt_CreateComputePipelines(SeCpu *c, void *ctx) {
+    PFN_vkCreateComputePipelines fn = (PFN_vkCreateComputePipelines)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    VkPipelineCache cache = (VkPipelineCache)(uintptr_t)SYSV_ARG1(c);
+    uint32_t count = (uint32_t)SYSV_ARG2(c);
+    const VkComputePipelineCreateInfo *in = (const VkComputePipelineCreateInfo *)(uintptr_t)SYSV_ARG3(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG4(c);
+    VkPipeline *out = (VkPipeline *)(uintptr_t)SYSV_ARG5(c);
+    VkResult r = fn(dev, cache, count, in, al, out);
+    if (r == VK_SUCCESS && in && out) {
+        for (uint32_t i = 0; i < count; i++) {
+            ProfShaderInfo si;
+            if (prof_lookup_shader((uint64_t)(uintptr_t)in[i].stage.module, &si)) {
+                if (vk_vt_amort_enabled() && si.tex >= 200 && si.imgw == 0) {
+                    zpre_set_insert(g_vt_amort_pipes, (uint64_t)(uintptr_t)out[i]);
+                }
+                if (vk_prof_enabled()) {
+                    uint32_t pid = prof_get_cpipe_id((uint64_t)(uintptr_t)out[i]);
+                    LOGI("VKPROF CPIPE p=%u bytes=%u wg=%ux%ux%u falu=%u tex=%u imgw=%u",
+                         pid, si.bytes, si.wg_x, si.wg_y, si.wg_z, si.falu, si.tex, si.imgw);
+                }
+            }
+        }
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static inline uint32_t prof_hash(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (uint32_t)(h & PROF_HT_MASK);
+}
+
+static uint32_t prof_get_cpipe_id(uint64_t pipe) {
+    if (!pipe) return 0;
+    uint32_t idx = prof_hash(pipe);
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfPipeInfo *e = &g_prof_cpipes[(idx + i) & PROF_HT_MASK];
+        if (e->handle == pipe) return e->id;
+        if (e->handle == 0) {
+            pthread_mutex_lock(&g_prof_meta_lock);
+            if (e->handle == 0) {
+                e->handle = pipe;
+                e->id = g_cpipe_next_id++;
+            }
+            uint32_t id = e->id;
+            pthread_mutex_unlock(&g_prof_meta_lock);
+            return id;
+        }
+    }
+    return 0;
+}
+
+static ProfCBInfo *prof_find_cb(uint64_t cb, int create) {
+    uint32_t idx = prof_hash(cb);
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfCBInfo *e = &g_prof_cbs[(idx + i) & PROF_HT_MASK];
+        if (e->handle == cb) return e;
+        if (create && e->handle == 0) {
+            e->handle = cb;
+            e->level = 0;
+            e->open_rec = -1;
+            e->cur_draws = 0;
+            e->cur_cpipe = 0;
+            e->skip_draws = 0;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void prof_store_rp(uint64_t rp, uint64_t load_rp, uint32_t att_cnt, const uint32_t *fmts,
+                          const uint8_t *lops, const uint8_t *sops, uint8_t depth_idx) {
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = prof_hash(rp);
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfRPInfo *e = &g_prof_rps[(idx + i) & PROF_HT_MASK];
+        if (e->handle == rp || e->handle == 0) {
+            e->handle = rp;
+            e->load_rp = load_rp;
+            e->att_cnt = att_cnt > 8 ? 8 : att_cnt;
+            e->depth_idx = depth_idx;
+            for (uint32_t k = 0; k < e->att_cnt; k++) {
+                e->fmts[k] = fmts[k];
+                e->load_ops[k] = lops[k];
+                e->store_ops[k] = sops[k];
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+}
+
+static int prof_lookup_rp(uint64_t rp, ProfRPInfo *out) {
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = prof_hash(rp);
+    int ok = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfRPInfo *e = &g_prof_rps[(idx + i) & PROF_HT_MASK];
+        if (e->handle == rp) { *out = *e; ok = 1; break; }
+        if (e->handle == 0) break;
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+    return ok;
+}
+
+static void prof_store_fb(uint64_t fb, uint64_t rp, uint32_t w, uint32_t h) {
+    pthread_mutex_lock(&g_prof_meta_lock);
+    uint32_t idx = prof_hash(fb);
+    for (uint32_t i = 0; i < 64; i++) {
+        ProfFBInfo *e = &g_prof_fbs[(idx + i) & PROF_HT_MASK];
+        if (e->handle == fb || e->handle == 0) {
+            e->handle = fb; e->rp = rp; e->w = w; e->h = h;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_prof_meta_lock);
+}
+
+static int prof_alloc_rec(uint32_t kind, const char *desc, uint32_t *out_slot) {
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) != 1) return -1;
+    uint32_t r = __atomic_fetch_add(&g_prof_rec_cnt, 1, __ATOMIC_RELAXED);
+    if (r >= PROF_MAX_RECS) return -1;
+    uint32_t s = __atomic_fetch_add(&g_prof_slot, 2, __ATOMIC_RELAXED);
+    if (s + 2 > PROF_MAX_SLOTS) return -1;
+    g_prof_recs[r].slot = s;
+    g_prof_recs[r].draws = 0;
+    g_prof_recs[r].kind = kind;
+    snprintf(g_prof_recs[r].desc, sizeof(g_prof_recs[r].desc), "%s", desc);
+    *out_slot = s;
+    return (int)r;
+}
+
+static void prof_finish_and_dump(void) {
+    if (!g_prof_dev || !g_prof_pool || !g_prof_get_qpr) return;
+    uint32_t nrec = __atomic_load_n(&g_prof_rec_cnt, __ATOMIC_ACQUIRE);
+    if (nrec > PROF_MAX_RECS) nrec = PROF_MAX_RECS;
+    uint32_t nslot = __atomic_load_n(&g_prof_slot, __ATOMIC_ACQUIRE);
+    if (nslot > PROF_MAX_SLOTS) nslot = PROF_MAX_SLOTS;
+    if (nrec == 0 || nslot < 2) return;
+
+    uint64_t ts[PROF_MAX_SLOTS];
+    memset(ts, 0, sizeof(ts));
+    VkResult qr = g_prof_get_qpr(g_prof_dev, g_prof_pool, 0, nslot,
+                                 (size_t)nslot * sizeof(uint64_t), ts,
+                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (qr != VK_SUCCESS) {
+        LOGW("VKPROF getQueryPoolResults=%d (nslot=%u nrec=%u)", (int)qr, nslot, nrec);
+        return;
+    }
+
+    typedef struct Agg {
+        char desc[64];
+        double ms;
+        uint32_t count;
+        uint32_t draws;
+    } Agg;
+    Agg aggs[256];
+    int nagg = 0;
+    double total_ms = 0.0;
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < nrec; i++) {
+        uint32_t s = g_prof_recs[i].slot;
+        if (s + 1 >= nslot) continue;
+        uint64_t t0 = ts[s], t1 = ts[s + 1];
+        if (t0 == 0 || t1 < t0) continue;
+        double ms = (double)(t1 - t0) * (double)g_prof_ts_period / 1e6;
+        if (ms > 200.0) continue; /* discard cross-frame outlier */
+        total_ms += ms;
+        valid++;
+        int found = -1;
+        for (int j = 0; j < nagg; j++) {
+            if (strcmp(aggs[j].desc, g_prof_recs[i].desc) == 0) { found = j; break; }
+        }
+        if (found < 0 && nagg < 256) {
+            found = nagg++;
+            snprintf(aggs[found].desc, sizeof(aggs[found].desc), "%s", g_prof_recs[i].desc);
+            aggs[found].ms = 0.0;
+            aggs[found].count = 0;
+            aggs[found].draws = 0;
+        }
+        if (found >= 0) {
+            aggs[found].ms += ms;
+            aggs[found].count++;
+            aggs[found].draws += g_prof_recs[i].draws;
+        }
+    }
+    for (int i = 1; i < nagg; i++) {
+        Agg key = aggs[i];
+        int j = i - 1;
+        while (j >= 0 && aggs[j].ms < key.ms) { aggs[j + 1] = aggs[j]; j--; }
+        aggs[j + 1] = key;
+    }
+    LOGI("VKPROF === FRAME GPU BREAKDOWN: sum=%.2fms valid=%u/%u rp=%llu drp=%llu draw=%llu drawIdx=%llu drawInd=%llu disp=%llu dispi=%llu bar=%llu ===",
+         total_ms, valid, nrec,
+         (unsigned long long)__atomic_exchange_n(&g_pf_rp, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_drp, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_draw, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_drawidx, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_drawind, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_disp, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_dispi, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_bar, 0, __ATOMIC_RELAXED));
+    int top = nagg < 25 ? nagg : 25;
+    for (int i = 0; i < top; i++) {
+        LOGI("VKPROF #%02d %6.2fms (%5.1f%%) n=%3u draws=%4u | %s",
+             i + 1, aggs[i].ms, total_ms > 0.01 ? (aggs[i].ms * 100.0 / total_ms) : 0.0,
+             aggs[i].count, aggs[i].draws, aggs[i].desc);
+    }
+    if (vk_prof_enabled() >= 2) {
+        int seq_n = 0;
+        for (uint32_t i = 0; i < nrec && seq_n < 50; i++) {
+            uint32_t s = g_prof_recs[i].slot;
+            if (s + 1 >= nslot) continue;
+            uint64_t t0 = ts[s], t1 = ts[s + 1];
+            if (t0 == 0 || t1 < t0) continue;
+            double ms = (double)(t1 - t0) * (double)g_prof_ts_period / 1e6;
+            if (ms >= 0.12 && ms <= 200.0) {
+                LOGI("VKPROF SEQ %02d %5.2fms d=%4u | %s", seq_n++, ms, g_prof_recs[i].draws, g_prof_recs[i].desc);
+            }
+        }
+    }
+}
+
+static int32_t vk_prof_AllocateCommandBuffers(SeCpu *c, void *ctx) {
+    PFN_vkAllocateCommandBuffers fn = (PFN_vkAllocateCommandBuffers)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkCommandBufferAllocateInfo *ai = (const VkCommandBufferAllocateInfo *)(uintptr_t)SYSV_ARG1(c);
+    VkCommandBuffer *cbs = (VkCommandBuffer *)(uintptr_t)SYSV_ARG2(c);
+    VkResult r = fn(dev, ai, cbs);
+    if (r == VK_SUCCESS && ai && cbs) {
+        pthread_mutex_lock(&g_prof_meta_lock);
+        for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+            ProfCBInfo *e = prof_find_cb((uint64_t)(uintptr_t)cbs[i], 1);
+            if (e) { e->level = (uint32_t)ai->level; e->open_rec = -1; e->cur_draws = 0; }
+        }
+        pthread_mutex_unlock(&g_prof_meta_lock);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_prof_CreateRenderPass(SeCpu *c, void *ctx) {
+    PFN_vkCreateRenderPass fn = (PFN_vkCreateRenderPass)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkRenderPassCreateInfo *ci = (const VkRenderPassCreateInfo *)(uintptr_t)SYSV_ARG1(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
+    VkRenderPass *out = (VkRenderPass *)(uintptr_t)SYSV_ARG3(c);
+    VkRenderPassCreateInfo ci_mod;
+    VkAttachmentDescription atts_mod[16];
+    const VkRenderPassCreateInfo *ci_use = ci;
+    if (vk_ubwc_enabled() && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
+        int changed = 0;
+        memcpy(atts_mod, ci->pAttachments, sizeof(VkAttachmentDescription) * ci->attachmentCount);
+        for (uint32_t i = 0; i < ci->attachmentCount; i++) {
+            uint32_t fmt = (uint32_t)atts_mod[i].format;
+            if (fmt >= 124 && fmt <= 130 &&
+                atts_mod[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                atts_mod[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+                int all_ro = (ci->subpassCount > 0);
+                for (uint32_t s = 0; s < ci->subpassCount && all_ro; s++) {
+                    const VkAttachmentReference *dr = ci->pSubpasses[s].pDepthStencilAttachment;
+                    if (dr && dr->attachment == i &&
+                        dr->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                        all_ro = 0;
+                    }
+                }
+                if (all_ro) {
+                    atts_mod[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    atts_mod[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    changed = 1;
+                }
+            }
+        }
+        if (changed) {
+            ci_mod = *ci;
+            ci_mod.pAttachments = atts_mod;
+            ci_use = &ci_mod;
+        }
+    }
+    VkResult r = fn(dev, ci_use, al, out);
+    if (r == VK_SUCCESS && ci && out && *out) {
+        uint32_t fmts[8] = {0}; uint8_t lops[8] = {0}, sops[8] = {0}; uint8_t di = 255;
+        uint32_t n = ci->attachmentCount > 8 ? 8 : ci->attachmentCount;
+        for (uint32_t i = 0; i < n; i++) {
+            fmts[i] = (uint32_t)ci->pAttachments[i].format;
+            lops[i] = (uint8_t)ci->pAttachments[i].loadOp;
+            sops[i] = (uint8_t)ci->pAttachments[i].storeOp;
+            if (fmts[i] >= 124 && fmts[i] <= 130) di = (uint8_t)i;
+        }
+        VkRenderPass load_rp = VK_NULL_HANDLE;
+        if (vk_shad_mode() > 0 && n == 1 &&
+            (fmts[0] == VK_FORMAT_D16_UNORM || fmts[0] == VK_FORMAT_D32_SFLOAT) &&
+            ci->pAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            VkAttachmentDescription att = ci->pAttachments[0];
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            if (att.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                att.initialLayout = att.finalLayout;
+            }
+            VkRenderPassCreateInfo lci = *ci;
+            lci.pAttachments = &att;
+            if (fn(dev, &lci, NULL, &load_rp) != VK_SUCCESS) load_rp = VK_NULL_HANDLE;
+        }
+        prof_store_rp((uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)load_rp, n, fmts, lops, sops, di);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_prof_CreateRenderPass2(SeCpu *c, void *ctx) {
+    PFN_vkCreateRenderPass2 fn = (PFN_vkCreateRenderPass2)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkRenderPassCreateInfo2 *ci = (const VkRenderPassCreateInfo2 *)(uintptr_t)SYSV_ARG1(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
+    VkRenderPass *out = (VkRenderPass *)(uintptr_t)SYSV_ARG3(c);
+    VkRenderPassCreateInfo2 ci_mod;
+    VkAttachmentDescription2 atts_mod[16];
+    const VkRenderPassCreateInfo2 *ci_use = ci;
+    if (vk_ubwc_enabled() && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
+        int changed = 0;
+        memcpy(atts_mod, ci->pAttachments, sizeof(VkAttachmentDescription2) * ci->attachmentCount);
+        for (uint32_t i = 0; i < ci->attachmentCount; i++) {
+            uint32_t fmt = (uint32_t)atts_mod[i].format;
+            if (fmt >= 124 && fmt <= 130 &&
+                atts_mod[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                atts_mod[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+                int all_ro = (ci->subpassCount > 0);
+                for (uint32_t s = 0; s < ci->subpassCount && all_ro; s++) {
+                    const VkAttachmentReference2 *dr = ci->pSubpasses[s].pDepthStencilAttachment;
+                    if (dr && dr->attachment == i &&
+                        dr->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                        all_ro = 0;
+                    }
+                }
+                if (all_ro) {
+                    atts_mod[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    atts_mod[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    changed = 1;
+                }
+            }
+        }
+        if (changed) {
+            ci_mod = *ci;
+            ci_mod.pAttachments = atts_mod;
+            ci_use = &ci_mod;
+        }
+    }
+    VkResult r = fn(dev, ci_use, al, out);
+    if (r == VK_SUCCESS && ci && out && *out) {
+        uint32_t fmts[8] = {0}; uint8_t lops[8] = {0}, sops[8] = {0}; uint8_t di = 255;
+        uint32_t n = ci->attachmentCount > 8 ? 8 : ci->attachmentCount;
+        for (uint32_t i = 0; i < n; i++) {
+            fmts[i] = (uint32_t)ci->pAttachments[i].format;
+            lops[i] = (uint8_t)ci->pAttachments[i].loadOp;
+            sops[i] = (uint8_t)ci->pAttachments[i].storeOp;
+            if (fmts[i] >= 124 && fmts[i] <= 130) di = (uint8_t)i;
+        }
+        VkRenderPass load_rp = VK_NULL_HANDLE;
+        if (vk_shad_mode() > 0 && n == 1 &&
+            (fmts[0] == VK_FORMAT_D16_UNORM || fmts[0] == VK_FORMAT_D32_SFLOAT) &&
+            ci->pAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            VkAttachmentDescription2 att = ci->pAttachments[0];
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            if (att.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                att.initialLayout = att.finalLayout;
+            }
+            VkRenderPassCreateInfo2 lci = *ci;
+            lci.pAttachments = &att;
+            if (fn(dev, &lci, NULL, &load_rp) != VK_SUCCESS) load_rp = VK_NULL_HANDLE;
+        }
+        prof_store_rp((uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)load_rp, n, fmts, lops, sops, di);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_opt_CreateGraphicsPipelines(SeCpu *c, void *ctx) {
+    PFN_vkCreateGraphicsPipelines fn = (PFN_vkCreateGraphicsPipelines)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    VkPipelineCache cache = (VkPipelineCache)(uintptr_t)SYSV_ARG1(c);
+    uint32_t count = (uint32_t)SYSV_ARG2(c);
+    const VkGraphicsPipelineCreateInfo *in = (const VkGraphicsPipelineCreateInfo *)(uintptr_t)SYSV_ARG3(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG4(c);
+    VkPipeline *out = (VkPipeline *)(uintptr_t)SYSV_ARG5(c);
+    if ((!g_vrs_cmd && !vk_no_zpre_enabled() && vk_prof_enabled() < 2) || !in || count == 0) {
+        return sysv_ret(c, (uint64_t)(int64_t)fn(dev, cache, count, in, al, out));
+    }
+    VkGraphicsPipelineCreateInfo *mod = (VkGraphicsPipelineCreateInfo *)malloc(sizeof(*mod) * count);
+    VkPipelineDynamicStateCreateInfo *dyn = (VkPipelineDynamicStateCreateInfo *)calloc(count, sizeof(*dyn));
+    VkPipelineDepthStencilStateCreateInfo *ds_buf = (VkPipelineDepthStencilStateCreateInfo *)calloc(count, sizeof(*ds_buf));
+    VkDynamicState **state_bufs = (VkDynamicState **)calloc(count, sizeof(*state_bufs));
+    if (!mod || !dyn || !ds_buf || !state_bufs) {
+        free(mod); free(dyn); free(ds_buf); free(state_bufs);
+        return sysv_ret(c, (uint64_t)(int64_t)fn(dev, cache, count, in, al, out));
+    }
+    uint8_t *zpre_skip_flags = (uint8_t *)calloc(count, 1);
+    int no_zpre = vk_no_zpre_enabled();
+    for (uint32_t i = 0; i < count; i++) {
+        mod[i] = in[i];
+        if (g_vrs_cmd) {
+            const VkPipelineDynamicStateCreateInfo *orig = in[i].pDynamicState;
+            uint32_t n = orig ? orig->dynamicStateCount : 0;
+            int has_fsr = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                if (orig->pDynamicStates[j] == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR) {
+                    has_fsr = 1;
+                    break;
+                }
+            }
+            if (!has_fsr) {
+                state_bufs[i] = (VkDynamicState *)malloc(sizeof(VkDynamicState) * (n + 1));
+                if (state_bufs[i]) {
+                    if (orig && n > 0) memcpy(state_bufs[i], orig->pDynamicStates, sizeof(VkDynamicState) * n);
+                    state_bufs[i][n] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+                    dyn[i].sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+                    dyn[i].pNext = orig ? orig->pNext : NULL;
+                    dyn[i].flags = orig ? orig->flags : 0;
+                    dyn[i].dynamicStateCount = n + 1;
+                    dyn[i].pDynamicStates = state_bufs[i];
+                    mod[i].pDynamicState = &dyn[i];
+                }
+            }
+        }
+        if ((no_zpre || vk_prof_enabled() >= 2) && in[i].renderPass && in[i].pDepthStencilState) {
+            ProfRPInfo rpi;
+            if (prof_lookup_rp((uint64_t)(uintptr_t)in[i].renderPass, &rpi)) {
+                const VkPipelineDepthStencilStateCreateInfo *ds = in[i].pDepthStencilState;
+                VkCullModeFlags cull = in[i].pRasterizationState ? in[i].pRasterizationState->cullMode : VK_CULL_MODE_NONE;
+                int has_discard = 0;
+                for (uint32_t s = 0; s < in[i].stageCount; s++) {
+                    if (in[i].pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+                        zpre_set_has(g_discard_shaders, (uint64_t)(uintptr_t)in[i].pStages[s].module)) {
+                        has_discard = 1;
+                        break;
+                    }
+                }
+                if (rpi.att_cnt == 1 && rpi.fmts[0] == VK_FORMAT_D24_UNORM_S8_UINT && ds->depthTestEnable) {
+                    if (ds->depthWriteEnable &&
+                        (ds->depthCompareOp == VK_COMPARE_OP_LESS ||
+                         ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL ||
+                         ds->depthCompareOp == VK_COMPARE_OP_GREATER ||
+                         ds->depthCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL)) {
+                        VkCompareOp op = (ds->depthCompareOp == VK_COMPARE_OP_LESS || ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL)
+                            ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_GREATER_OR_EQUAL;
+                        __atomic_store_n(&g_zpre_cmp_op, op, __ATOMIC_RELAXED);
+                    }
+                    if (no_zpre && !has_discard && cull != VK_CULL_MODE_NONE && zpre_skip_flags) {
+                        zpre_skip_flags[i] = 1;
+                    }
+                    uint32_t lc = __atomic_fetch_add(&g_zpre_log_cnt, 1, __ATOMIC_RELAXED);
+                    if (lc < 5) {
+                        LOGI("VKOPT ZPRE pipe: test=%u write=%u cmp=%d cull=%u disc=%d",
+                             ds->depthTestEnable, ds->depthWriteEnable, (int)ds->depthCompareOp, (unsigned)cull, has_discard);
+                    }
+                } else if (rpi.att_cnt == 6 && rpi.depth_idx < rpi.att_cnt &&
+                           rpi.fmts[rpi.depth_idx] == VK_FORMAT_D24_UNORM_S8_UINT) {
+                    uint32_t lc = __atomic_fetch_add(&g_gbuf_log_cnt, 1, __ATOMIC_RELAXED);
+                    if (lc < 8) {
+                        LOGI("VKOPT GBUF pipe: test=%u write=%u cmp=%d cull=%u disc=%d",
+                             ds->depthTestEnable, ds->depthWriteEnable, (int)ds->depthCompareOp, (unsigned)cull, has_discard);
+                    }
+                    if (no_zpre && !has_discard && cull != VK_CULL_MODE_NONE &&
+                        ds->depthTestEnable && !ds->depthWriteEnable &&
+                        (ds->depthCompareOp == VK_COMPARE_OP_EQUAL ||
+                         ds->depthCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL ||
+                         ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL)) {
+                        ds_buf[i] = *ds;
+                        ds_buf[i].depthWriteEnable = VK_TRUE;
+                        if (ds_buf[i].depthCompareOp == VK_COMPARE_OP_EQUAL) {
+                            ds_buf[i].depthCompareOp = __atomic_load_n(&g_zpre_cmp_op, __ATOMIC_RELAXED);
+                        }
+                        mod[i].pDepthStencilState = &ds_buf[i];
+                        uint32_t pc = __atomic_add_fetch(&g_gbuf_patched, 1, __ATOMIC_RELAXED);
+                        if (pc <= 3 || (pc % 500) == 0) {
+                            LOGI("VKOPT NO_ZPRE: patched opaque G-Buffer pipes=%u (cmp -> %d, write=1)",
+                                 pc, (int)ds_buf[i].depthCompareOp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    VkResult r = fn(dev, cache, count, mod, al, out);
+    if (r == VK_SUCCESS && out && zpre_skip_flags) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (zpre_skip_flags[i] && out[i]) {
+                zpre_set_insert(g_zpre_skip_pipes, (uint64_t)(uintptr_t)out[i]);
+            }
+        }
+    }
+    free(zpre_skip_flags);
+    for (uint32_t i = 0; i < count; i++) free(state_bufs[i]);
+    free(state_bufs);
+    free(ds_buf);
+    free(dyn);
+    free(mod);
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_opt_CmdBindPipeline(SeCpu *c, void *ctx) {
+    PFN_vkCmdBindPipeline fn = (PFN_vkCmdBindPipeline)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    VkPipelineBindPoint bp = (VkPipelineBindPoint)SYSV_ARG1(c);
+    VkPipeline pipe = (VkPipeline)(uintptr_t)SYSV_ARG2(c);
+    if (bp == VK_PIPELINE_BIND_POINT_COMPUTE && (vk_prof_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled())) {
+        ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+        if (cbi) {
+            if (vk_prof_enabled() || vk_cp_opt_active()) {
+                cbi->cur_cpipe = prof_get_cpipe_id((uint64_t)(uintptr_t)pipe);
+            }
+            if (vk_vt_amort_enabled()) {
+                cbi->is_vt_cpipe = (uint8_t)zpre_set_has(g_vt_amort_pipes, (uint64_t)(uintptr_t)pipe);
+            }
+        }
+    } else if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && vk_no_zpre_enabled()) {
+        ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+        if (cbi) cbi->skip_gpipe = (uint8_t)zpre_set_has(g_zpre_skip_pipes, (uint64_t)(uintptr_t)pipe);
+    }
+    fn(cb, bp, pipe);
+    return sysv_ret_void(c);
+}
+
+static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi,
+                                     VkRenderPassBeginInfo *bi_mod, const VkRenderPassBeginInfo **bi_use,
+                                     ProfCBInfo *cbi, int has_rp, const ProfRPInfo *rpi,
+                                     VkExtent2D *out_vrs) {
+    *bi_use = bi;
+    out_vrs->width = 1;
+    out_vrs->height = 1;
+    if (cbi) { cbi->skip_draws = 0; cbi->in_zpre_rp = 0; }
+    if (!bi || !has_rp) return;
+
+    uint32_t w = bi->renderArea.extent.width;
+    uint32_t h = bi->renderArea.extent.height;
+    uint32_t att_cnt = rpi->att_cnt;
+    uint32_t f0 = att_cnt > 0 ? rpi->fmts[0] : 0;
+    uint32_t df = rpi->depth_idx < att_cnt ? rpi->fmts[rpi->depth_idx] : 0;
+    uint64_t fidx = __atomic_load_n(&g_frame_idx, __ATOMIC_RELAXED);
+
+    /* 1. Temporal Shadow Cascade & Point-Light Amortization */
+    int sm = vk_shad_mode();
+    if (sm > 0 && fidx >= 12 && att_cnt == 1) {
+        if ((w == 1024 || w == 2048) && h == w && f0 == VK_FORMAT_D16_UNORM) {
+            if (rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && rpi->load_rp != 0) {
+                uint32_t k = __atomic_fetch_add(&g_frame_shad_cs_idx, 1, __ATOMIC_RELAXED);
+                int skip = 0;
+                if (sm == 1) {
+                    if (k == 1 && (fidx & 1ULL) != 0) skip = 1;
+                    else if (k == 2 && (fidx & 3ULL) != 1) skip = 1;
+                    else if (k >= 3 && (fidx & 3ULL) != 3) skip = 1;
+                } else {
+                    if (k == 1 && (fidx % 3ULL) != 0) skip = 1;
+                    else if (k == 2 && (fidx % 3ULL) != 1) skip = 1;
+                    else if (k >= 3 && (fidx % 3ULL) != 2) skip = 1;
+                }
+                if (skip) {
+                    *bi_mod = *bi;
+                    bi_mod->renderPass = (VkRenderPass)(uintptr_t)rpi->load_rp;
+                    *bi_use = bi_mod;
+                    if (cbi) cbi->skip_draws = 1;
+                    return;
+                }
+            } else if (rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                uint32_t k = __atomic_fetch_add(&g_frame_shad_ls_idx, 1, __ATOMIC_RELAXED);
+                int skip = (sm >= 2) ? (((fidx + k) % 3ULL) != 0) : (((fidx + k) & 1ULL) != 0);
+                if (skip) {
+                    if (cbi) cbi->skip_draws = 1;
+                    return;
+                }
+            }
+        } else if (w <= 512 && h == w && f0 == VK_FORMAT_D32_SFLOAT &&
+                   rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && rpi->load_rp != 0) {
+            /* Point-light shadow maps (128x128 / 256x256 / 512x512 D32_SFLOAT): stagger updates */
+            uint32_t k = __atomic_fetch_add(&g_frame_shad_pt_idx, 1, __ATOMIC_RELAXED);
+            int skip = (sm >= 2) ? (((fidx + k) % 3ULL) != 0) : (((fidx + k) & 1ULL) != 0);
+            if (skip) {
+                *bi_mod = *bi;
+                bi_mod->renderPass = (VkRenderPass)(uintptr_t)rpi->load_rp;
+                *bi_use = bi_mod;
+                if (cbi) cbi->skip_draws = 1;
+                return;
+            }
+        }
+    }
+
+    /* 2. Skip redundant 1080p motion-vector draws when FSR & TAA are disabled */
+    if (vk_skip_vel_enabled() && fidx >= 12 && w >= 1280 && h >= 720 &&
+        att_cnt == 2 && f0 == VK_FORMAT_R16G16_SFLOAT && df == VK_FORMAT_D24_UNORM_S8_UINT &&
+        rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        if (cbi) cbi->skip_draws = 1;
+        return;
+    }
+
+    /* 2b. Skip opaque Depth Prepass draws on Adreno LRZ (keep alpha-test/double-sided foliage!) */
+    if (vk_no_zpre_enabled() && fidx >= 12 && w >= 1280 && h >= 720 &&
+        att_cnt == 1 && f0 == VK_FORMAT_D24_UNORM_S8_UINT &&
+        rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
+        if (cbi) cbi->in_zpre_rp = 1;
+        return;
+    }
+
+    /* 3. Selective Hardware VRS on heavy 1080p color passes (keep Depth & UI at 1x1!) */
+    int vrs = vk_vrs_mode();
+    if (vrs > 0 && g_vrs_cmd && w >= 1280 && h >= 720) {
+        uint32_t vh = (vrs >= 2) ? 2 : 1;
+        if (att_cnt >= 4 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
+            /* G-Buffer pass (6 attachments, 674 draws): huge ALU/bandwidth win, edges stay 1080p */
+            out_vrs->width = 2; out_vrs->height = vh;
+        } else if (att_cnt == 2 && f0 == VK_FORMAT_R16G16_SFLOAT && df == VK_FORMAT_D24_UNORM_S8_UINT) {
+            /* Velocity pass */
+            out_vrs->width = 2; out_vrs->height = 2;
+        } else if (f0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+            /* Transparents / particles / HDR post passes */
+            out_vrs->width = 2; out_vrs->height = vh;
+        } else if (vrs >= 2 && att_cnt == 1 && f0 == VK_FORMAT_R8_UNORM) {
+            /* Screen-space shadow/AO mask */
+            out_vrs->width = 2; out_vrs->height = 2;
+        }
+    }
+}
+
+static int32_t vk_prof_CreateFramebuffer(SeCpu *c, void *ctx) {
+    PFN_vkCreateFramebuffer fn = (PFN_vkCreateFramebuffer)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkFramebufferCreateInfo *ci = (const VkFramebufferCreateInfo *)(uintptr_t)SYSV_ARG1(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
+    VkFramebuffer *out = (VkFramebuffer *)(uintptr_t)SYSV_ARG3(c);
+    VkResult r = fn(dev, ci, al, out);
+    if (r == VK_SUCCESS && ci && out && *out) {
+        prof_store_fb((uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)ci->renderPass, ci->width, ci->height);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_prof_CmdBeginRenderPass(SeCpu *c, void *ctx) {
+    PFN_vkCmdBeginRenderPass fn = (PFN_vkCmdBeginRenderPass)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    const VkRenderPassBeginInfo *bi = (const VkRenderPassBeginInfo *)(uintptr_t)SYSV_ARG1(c);
+    VkSubpassContents sc = (VkSubpassContents)SYSV_ARG2(c);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 1);
+    ProfRPInfo rpi;
+    memset(&rpi, 0, sizeof(rpi));
+    int has_rp = bi ? prof_lookup_rp((uint64_t)(uintptr_t)bi->renderPass, &rpi) : 0;
+
+    VkRenderPassBeginInfo bi_mod;
+    const VkRenderPassBeginInfo *bi_use = bi;
+    VkExtent2D vrs_size = {1, 1};
+    vk_opt_apply_rp_policies(cb, bi, &bi_mod, &bi_use, cbi, has_rp, &rpi, &vrs_size);
+
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_rp, 1, __ATOMIC_RELAXED);
+        if (cbi && cbi->level == 0 && g_prof_cmd_ts && g_prof_pool && bi) {
+            char ls[20] = "";
+            for (uint32_t i = 0; i < rpi.att_cnt && i < 8; i++) {
+                ls[i * 2] = rpi.load_ops[i] == 0 ? 'L' : (rpi.load_ops[i] == 1 ? 'C' : 'D');
+                ls[i * 2 + 1] = rpi.store_ops[i] == 0 ? 'S' : 'X';
+                ls[i * 2 + 2] = '\0';
+            }
+            char desc[64];
+            snprintf(desc, sizeof(desc), "RP %ux%u a=%u f0=%u df=%u %s%s",
+                     bi->renderArea.extent.width, bi->renderArea.extent.height,
+                     has_rp ? rpi.att_cnt : 0,
+                     (has_rp && rpi.att_cnt > 0) ? rpi.fmts[0] : 0,
+                     (has_rp && rpi.depth_idx < rpi.att_cnt) ? rpi.fmts[rpi.depth_idx] : 0,
+                     ls, cbi->skip_draws ? " SKIP" : "");
+            uint32_t slot = 0;
+            int rec = prof_alloc_rec(1, desc, &slot);
+            if (rec >= 0) {
+                g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
+                cbi->open_rec = rec;
+                cbi->cur_draws = 0;
+            }
+        }
+    }
+    fn(cb, bi_use, sc);
+    if (g_vrs_cmd && sc == VK_SUBPASS_CONTENTS_INLINE) {
+        VkFragmentShadingRateCombinerOpKHR ops[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+        };
+        g_vrs_cmd(cb, &vrs_size, ops);
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdEndRenderPass(SeCpu *c, void *ctx) {
+    PFN_vkCmdEndRenderPass fn = (PFN_vkCmdEndRenderPass)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    fn(cb);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+    if (cbi) {
+        cbi->skip_draws = 0;
+        cbi->in_zpre_rp = 0;
+        if (cbi->open_rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
+            int rec = cbi->open_rec;
+            cbi->open_rec = -1;
+            g_prof_recs[rec].draws = cbi->cur_draws;
+            g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
+        }
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdBeginRenderPass2(SeCpu *c, void *ctx) {
+    PFN_vkCmdBeginRenderPass2 fn = (PFN_vkCmdBeginRenderPass2)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    const VkRenderPassBeginInfo *bi = (const VkRenderPassBeginInfo *)(uintptr_t)SYSV_ARG1(c);
+    const VkSubpassBeginInfo *sbi = (const VkSubpassBeginInfo *)(uintptr_t)SYSV_ARG2(c);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 1);
+    ProfRPInfo rpi;
+    memset(&rpi, 0, sizeof(rpi));
+    int has_rp = bi ? prof_lookup_rp((uint64_t)(uintptr_t)bi->renderPass, &rpi) : 0;
+
+    VkRenderPassBeginInfo bi_mod;
+    const VkRenderPassBeginInfo *bi_use = bi;
+    VkExtent2D vrs_size = {1, 1};
+    vk_opt_apply_rp_policies(cb, bi, &bi_mod, &bi_use, cbi, has_rp, &rpi, &vrs_size);
+
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_rp, 1, __ATOMIC_RELAXED);
+        if (cbi && cbi->level == 0 && g_prof_cmd_ts && g_prof_pool && bi) {
+            char ls[20] = "";
+            for (uint32_t i = 0; i < rpi.att_cnt && i < 8; i++) {
+                ls[i * 2] = rpi.load_ops[i] == 0 ? 'L' : (rpi.load_ops[i] == 1 ? 'C' : 'D');
+                ls[i * 2 + 1] = rpi.store_ops[i] == 0 ? 'S' : 'X';
+                ls[i * 2 + 2] = '\0';
+            }
+            char desc[64];
+            snprintf(desc, sizeof(desc), "RP2 %ux%u a=%u f0=%u df=%u %s%s",
+                     bi->renderArea.extent.width, bi->renderArea.extent.height,
+                     has_rp ? rpi.att_cnt : 0,
+                     (has_rp && rpi.att_cnt > 0) ? rpi.fmts[0] : 0,
+                     (has_rp && rpi.depth_idx < rpi.att_cnt) ? rpi.fmts[rpi.depth_idx] : 0,
+                     ls, cbi->skip_draws ? " SKIP" : "");
+            uint32_t slot = 0;
+            int rec = prof_alloc_rec(1, desc, &slot);
+            if (rec >= 0) {
+                g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
+                cbi->open_rec = rec;
+                cbi->cur_draws = 0;
+            }
+        }
+    }
+    fn(cb, bi_use, sbi);
+    if (g_vrs_cmd && sbi && sbi->contents == VK_SUBPASS_CONTENTS_INLINE) {
+        VkFragmentShadingRateCombinerOpKHR ops[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+        };
+        g_vrs_cmd(cb, &vrs_size, ops);
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdEndRenderPass2(SeCpu *c, void *ctx) {
+    PFN_vkCmdEndRenderPass2 fn = (PFN_vkCmdEndRenderPass2)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    const VkSubpassEndInfo *sei = (const VkSubpassEndInfo *)(uintptr_t)SYSV_ARG1(c);
+    fn(cb, sei);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+    if (cbi) {
+        cbi->skip_draws = 0;
+        cbi->in_zpre_rp = 0;
+        if (cbi->open_rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
+            int rec = cbi->open_rec;
+            cbi->open_rec = -1;
+            g_prof_recs[rec].draws = cbi->cur_draws;
+            g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
+        }
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdBeginRendering(SeCpu *c, void *ctx) {
+    PFN_vkCmdBeginRendering fn = (PFN_vkCmdBeginRendering)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    const VkRenderingInfo *ri = (const VkRenderingInfo *)(uintptr_t)SYSV_ARG1(c);
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_drp, 1, __ATOMIC_RELAXED);
+        ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+        if (cbi && cbi->level == 0 && g_prof_cmd_ts && g_prof_pool && ri) {
+            char desc[64];
+            snprintf(desc, sizeof(desc), "DRP %ux%u c=%u d=%d s=%d",
+                     ri->renderArea.extent.width, ri->renderArea.extent.height,
+                     ri->colorAttachmentCount, ri->pDepthAttachment != NULL, ri->pStencilAttachment != NULL);
+            uint32_t slot = 0;
+            int rec = prof_alloc_rec(2, desc, &slot);
+            if (rec >= 0) {
+                g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
+                cbi->open_rec = rec;
+                cbi->cur_draws = 0;
+            }
+        }
+    }
+    fn(cb, ri);
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdEndRendering(SeCpu *c, void *ctx) {
+    PFN_vkCmdEndRendering fn = (PFN_vkCmdEndRendering)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    fn(cb);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+    if (cbi && cbi->open_rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
+        int rec = cbi->open_rec;
+        cbi->open_rec = -1;
+        g_prof_recs[rec].draws = cbi->cur_draws;
+        g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdDispatch(SeCpu *c, void *ctx) {
+    PFN_vkCmdDispatch fn = (PFN_vkCmdDispatch)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    uint32_t gx = (uint32_t)SYSV_ARG1(c), gy = (uint32_t)SYSV_ARG2(c), gz = (uint32_t)SYSV_ARG3(c);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+    uint64_t fidx = __atomic_load_n(&g_frame_idx, __ATOMIC_RELAXED);
+    if (fidx >= 12) {
+        if (vk_half_fog_enabled() && ((gx == 20 && gy == 12 && gz == 32) || (gx == 7 && gy == 4 && gz == 12))) {
+            if ((fidx & 1ULL) != 0) return sysv_ret_void(c);
+        }
+        if (vk_vt_amort_enabled() && cbi && cbi->is_vt_cpipe && gx >= 80 && gy >= 45 && gz == 1) {
+            if ((fidx % 3ULL) != 0) return sysv_ret_void(c);
+        }
+        if (cbi && cbi->cur_cpipe && vk_cp_opt_active()) {
+            if (vk_cp_in_list(cbi->cur_cpipe, g_skip_cp, g_skip_cp_cnt)) return sysv_ret_void(c);
+            if ((fidx & 1ULL) != 0 && vk_cp_in_list(cbi->cur_cpipe, g_half_cp, g_half_cp_cnt)) return sysv_ret_void(c);
+        }
+    }
+    int rec = -1;
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_disp, 1, __ATOMIC_RELAXED);
+        if (cbi && cbi->level == 0 && cbi->open_rec < 0 && g_prof_cmd_ts && g_prof_pool) {
+            char desc[64];
+            if ((gx >= 30 && gy >= 17) || gz >= 8) {
+                snprintf(desc, sizeof(desc), "DISP %ux%ux%u p=%u", gx, gy, gz, cbi->cur_cpipe);
+            } else {
+                snprintf(desc, sizeof(desc), "DISP %ux%ux%u", gx, gy, gz);
+            }
+            uint32_t slot = 0;
+            rec = prof_alloc_rec(3, desc, &slot);
+            if (rec >= 0) g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
+        }
+    }
+    fn(cb, gx, gy, gz);
+    if (rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
+        g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdDispatchIndirect(SeCpu *c, void *ctx) {
+    PFN_vkCmdDispatchIndirect fn = (PFN_vkCmdDispatchIndirect)ctx;
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
+    VkBuffer buf = (VkBuffer)(uintptr_t)SYSV_ARG1(c);
+    VkDeviceSize off = (VkDeviceSize)SYSV_ARG2(c);
+    ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
+    uint64_t fidx = __atomic_load_n(&g_frame_idx, __ATOMIC_RELAXED);
+    if (fidx >= 12 && cbi && cbi->cur_cpipe && vk_cp_opt_active()) {
+        if (vk_cp_in_list(cbi->cur_cpipe, g_skip_cp, g_skip_cp_cnt)) return sysv_ret_void(c);
+        if ((fidx & 1ULL) != 0 && vk_cp_in_list(cbi->cur_cpipe, g_half_cp, g_half_cp_cnt)) return sysv_ret_void(c);
+    }
+    int rec = -1;
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_dispi, 1, __ATOMIC_RELAXED);
+        if (cbi && cbi->level == 0 && cbi->open_rec < 0 && g_prof_cmd_ts && g_prof_pool) {
+            char desc[64];
+            snprintf(desc, sizeof(desc), "DISPI p=%u", cbi->cur_cpipe);
+            uint32_t slot = 0;
+            rec = prof_alloc_rec(4, desc, &slot);
+            if (rec >= 0) g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
+        }
+    }
+    fn(cb, buf, off);
+    if (rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
+        g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
+    }
+    return sysv_ret_void(c);
+}
+
+static int32_t vk_prof_CmdDraw(SeCpu *c, void *ctx) {
+    ProfCBInfo *cbi = prof_find_cb(SYSV_ARG0(c), 0);
+    if (cbi && (cbi->skip_draws || (cbi->in_zpre_rp && cbi->skip_gpipe))) return sysv_ret_void(c);
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_draw, 1, __ATOMIC_RELAXED);
+        if (cbi) cbi->cur_draws++;
+    }
+    return sysv_ret(c, ((VkFn5)ctx)(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c)));
+}
+
+static int32_t vk_prof_CmdDrawIndexed(SeCpu *c, void *ctx) {
+    ProfCBInfo *cbi = prof_find_cb(SYSV_ARG0(c), 0);
+    if (cbi && (cbi->skip_draws || (cbi->in_zpre_rp && cbi->skip_gpipe))) return sysv_ret_void(c);
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_drawidx, 1, __ATOMIC_RELAXED);
+        if (cbi) cbi->cur_draws++;
+    }
+    return sysv_ret(c, ((VkFn6)ctx)(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c), SYSV_ARG5(c)));
+}
+
+static int32_t vk_prof_CmdDrawIndirect(SeCpu *c, void *ctx) {
+    ProfCBInfo *cbi = prof_find_cb(SYSV_ARG0(c), 0);
+    if (cbi && (cbi->skip_draws || (cbi->in_zpre_rp && cbi->skip_gpipe))) return sysv_ret_void(c);
+    return sysv_ret(c, ((VkFn5)ctx)(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c)));
+}
+
+static int32_t vk_prof_CmdDrawIndexedIndirect(SeCpu *c, void *ctx) {
+    ProfCBInfo *cbi = prof_find_cb(SYSV_ARG0(c), 0);
+    if (cbi && (cbi->skip_draws || (cbi->in_zpre_rp && cbi->skip_gpipe))) return sysv_ret_void(c);
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_drawind, 1, __ATOMIC_RELAXED);
+        if (cbi) cbi->cur_draws++;
+    }
+    return sysv_ret(c, ((VkFn5)ctx)(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c)));
+}
+
+static int32_t vk_prof_CmdPipelineBarrier(SeCpu *c, void *ctx) {
+    if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_fetch_add(&g_pf_bar, 1, __ATOMIC_RELAXED);
+    }
+    return sysv_ret(c, ((VkFn10)ctx)(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c),
+                                     SYSV_ARG5(c), sysv_stack_arg(c, 0), sysv_stack_arg(c, 1),
+                                     sysv_stack_arg(c, 2), sysv_stack_arg(c, 3)));
 }
 
 static int32_t vk_custom_EnumerateDeviceExtensionProperties(SeCpu *c, void *ctx) {
@@ -398,6 +1683,7 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     VkDeviceCreateInfo ci = *in;
     const char *exts[128];
     uint32_t ec = 0;
+    int vrs_already = 0;
     for (uint32_t i = 0; i < in->enabledExtensionCount && ec < 128; i++) {
         const char *e = in->ppEnabledExtensionNames[i];
         int ok = !is_blocked_dev_ext(e) && (sup == NULL);
@@ -407,9 +1693,78 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
             }
         }
         if (ok) {
+            if (strcmp(e, "VK_KHR_fragment_shading_rate") == 0) vrs_already = 1;
             exts[ec++] = e;
+            LOGI("vkCreateDevice: enable ext %s", e);
         } else {
             LOGW("vkCreateDevice: stripping unsupported ext %s", e);
+        }
+    }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_feat;
+    int vrs_injected = 0;
+    if (vk_vrs_mode() > 0 && sup && ec < 128) {
+        int has_vrs = 0;
+        for (uint32_t j = 0; j < sup_n; j++) {
+            if (strcmp(sup[j].extensionName, "VK_KHR_fragment_shading_rate") == 0) {
+                has_vrs = 1;
+                break;
+            }
+        }
+        if (has_vrs) {
+            /* Verify GPU actually supports pipelineFragmentShadingRate before enabling */
+            int sup_pfsr = 0;
+            PFN_vkGetPhysicalDeviceFeatures2 gpdf2 =
+                (PFN_vkGetPhysicalDeviceFeatures2)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceFeatures2");
+            if (gpdf2) {
+                VkPhysicalDeviceFragmentShadingRateFeaturesKHR q_vrs;
+                memset(&q_vrs, 0, sizeof(q_vrs));
+                q_vrs.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+                VkPhysicalDeviceFeatures2 q_f2;
+                memset(&q_f2, 0, sizeof(q_f2));
+                q_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                q_f2.pNext = &q_vrs;
+                gpdf2(pd, &q_f2);
+                sup_pfsr = (q_vrs.pipelineFragmentShadingRate == VK_TRUE);
+            }
+            if (sup_pfsr) {
+                if (!vrs_already) {
+                    exts[ec++] = "VK_KHR_fragment_shading_rate";
+                }
+                int has_vrs_struct = 0;
+                for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci.pNext; s; s = s->pNext) {
+                    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR) {
+                        has_vrs_struct = 1;
+                        break;
+                    }
+                }
+                if (!has_vrs_struct) {
+                    memset(&vrs_feat, 0, sizeof(vrs_feat));
+                    vrs_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+                    vrs_feat.pNext = (void *)ci.pNext;
+                    vrs_feat.pipelineFragmentShadingRate = VK_TRUE;
+                    ci.pNext = &vrs_feat;
+                }
+                vrs_injected = 1;
+                LOGI("VKOPT VRS: requesting VK_KHR_fragment_shading_rate (mode=%d)", vk_vrs_mode());
+            } else {
+                LOGI("VKOPT VRS: extension present but pipelineFragmentShadingRate=0; skipping");
+            }
+        }
+    }
+    if (vk_prof_enabled() && sup) {
+        const char *interesting[] = {
+            "VK_KHR_shader_float16_int8", "VK_EXT_subgroup_size_control",
+            "VK_KHR_fragment_shading_rate", "VK_EXT_fragment_density_map",
+            "VK_QCOM_fragment_density_map_offset", "VK_QCOM_render_pass_transform",
+            "VK_QCOM_render_pass_shader_resolve", "VK_QCOM_tile_properties",
+            "VK_EXT_host_query_reset", NULL
+        };
+        for (int k = 0; interesting[k]; k++) {
+            int has = 0;
+            for (uint32_t j = 0; j < sup_n; j++) {
+                if (strcmp(sup[j].extensionName, interesting[k]) == 0) { has = 1; break; }
+            }
+            LOGI("VKPROF gpu_ext %s = %d", interesting[k], has);
         }
     }
     free(sup);
@@ -421,6 +1776,43 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     VkResult r = fn(pd, &ci, NULL, out_dev);
     if (r == VK_SUCCESS) {
         g_vk_phys_dev = pd;
+        if (vrs_injected && *out_dev) {
+            g_vrs_cmd = (PFN_vkCmdSetFragmentShadingRateKHR)g_vk_gdpa(*out_dev, "vkCmdSetFragmentShadingRateKHR");
+            LOGI("VKOPT active: vrs=%d cmd=%p shad=%d zpre=%d ubwc=%d fog=%d vt=%d vel=%d",
+                 vk_vrs_mode(), (void *)g_vrs_cmd, vk_shad_mode(), vk_no_zpre_enabled(),
+                 vk_ubwc_enabled(), vk_half_fog_enabled(), vk_vt_amort_enabled(), vk_skip_vel_enabled());
+        } else if (vk_hooks_active() || vk_ubwc_enabled()) {
+            LOGI("VKOPT active: vrs=0 shad=%d zpre=%d ubwc=%d fog=%d vt=%d vel=%d",
+                 vk_shad_mode(), vk_no_zpre_enabled(), vk_ubwc_enabled(),
+                 vk_half_fog_enabled(), vk_vt_amort_enabled(), vk_skip_vel_enabled());
+        }
+        if (vk_prof_enabled() && *out_dev) {
+            g_prof_dev = *out_dev;
+            PFN_vkGetPhysicalDeviceProperties gpdp =
+                (PFN_vkGetPhysicalDeviceProperties)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceProperties");
+            if (gpdp) {
+                VkPhysicalDeviceProperties props;
+                memset(&props, 0, sizeof(props));
+                gpdp(pd, &props);
+                g_prof_ts_period = props.limits.timestampPeriod;
+                LOGI("VKPROF gpu='%s' api=0x%x tsPeriod=%.3fns tsCG=%u",
+                     props.deviceName, props.apiVersion, g_prof_ts_period,
+                     props.limits.timestampComputeAndGraphics);
+            }
+            PFN_vkCreateQueryPool cqp = (PFN_vkCreateQueryPool)g_vk_gdpa(*out_dev, "vkCreateQueryPool");
+            g_prof_cmd_ts = (PFN_vkCmdWriteTimestamp)g_vk_gdpa(*out_dev, "vkCmdWriteTimestamp");
+            g_prof_reset_qp = (PFN_vkResetQueryPool)g_vk_gdpa(*out_dev, "vkResetQueryPool");
+            g_prof_get_qpr = (PFN_vkGetQueryPoolResults)g_vk_gdpa(*out_dev, "vkGetQueryPoolResults");
+            if (cqp && g_prof_cmd_ts && g_prof_reset_qp && g_prof_get_qpr) {
+                VkQueryPoolCreateInfo qci;
+                memset(&qci, 0, sizeof(qci));
+                qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qci.queryCount = PROF_MAX_SLOTS;
+                VkResult qr = cqp(*out_dev, &qci, NULL, &g_prof_pool);
+                LOGI("VKPROF queryPool=%p res=%d", (void *)g_prof_pool, (int)qr);
+            }
+        }
     }
     LOGI("vkCreateDevice (exts=%u) -> %d (dev=%p)", ec, r, (void *)*out_dev);
     return sysv_ret(c, (uint64_t)(int64_t)r);
@@ -599,10 +1991,29 @@ static int32_t vk_custom_CreateImage(SeCpu *c, void *ctx) {
     const VkAllocationCallbacks *alloc = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
     VkImage *out_img = (VkImage *)(uintptr_t)SYSV_ARG3(c);
     if (!in || !out_img) return sysv_ret(c, (uint64_t)(int64_t)VK_ERROR_INITIALIZATION_FAILED);
-    VkResult r = fn(dev, in, alloc, out_img);
+    VkImageCreateInfo mod = *in;
+    const VkImageCreateInfo *use_ci = in;
+    if (vk_ubwc_enabled() &&
+        in->extent.width >= 960 &&
+        in->format == VK_FORMAT_R8G8B8A8_UNORM &&
+        (in->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        (in->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        mod.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        use_ci = &mod;
+        LOGI("VKOPT UBWC: strip STORAGE_BIT on %ux%u fmt=%d (0x%x -> 0x%x)",
+             in->extent.width, in->extent.height, (int)in->format, in->usage, mod.usage);
+    }
+    VkResult r = fn(dev, use_ci, alloc, out_img);
     if (r < 0) {
         LOGW("vkCreateImage(%ux%u fmt=%d usage=0x%x flags=0x%x) -> %d",
              in->extent.width, in->extent.height, (int)in->format, in->usage, in->flags, (int)r);
+    } else if (vk_prof_enabled() &&
+               (in->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+               (in->extent.width >= 640 || in->extent.height >= 480)) {
+        LOGI("VKPROF RT_IMG %ux%ux%u fmt=%d mips=%u lay=%u smp=%u usage=0x%x flags=0x%x",
+             in->extent.width, in->extent.height, in->extent.depth,
+             (int)in->format, in->mipLevels, in->arrayLayers, (unsigned)in->samples,
+             in->usage, in->flags);
     }
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
@@ -692,6 +2103,35 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
     }
 
     frames++;
+    __atomic_fetch_add(&g_frame_idx, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_frame_shad_cs_idx, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_frame_shad_ls_idx, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_frame_shad_pt_idx, 0, __ATOMIC_RELAXED);
+    if (vk_prof_enabled() && g_prof_dev && g_prof_pool && g_prof_reset_qp) {
+        int st = __atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE);
+        if (st == 1) {
+            __atomic_store_n(&g_prof_state, 2, __ATOMIC_RELEASE);
+            g_prof_wait_frames = 5;
+        } else if (st == 2) {
+            if (--g_prof_wait_frames <= 0) {
+                prof_finish_and_dump();
+                __atomic_store_n(&g_prof_state, 0, __ATOMIC_RELEASE);
+            }
+        } else if (st == 0 && frames >= 30 && (frames % 100) == 30) {
+            g_prof_reset_qp(g_prof_dev, g_prof_pool, 0, PROF_MAX_SLOTS);
+            __atomic_store_n(&g_prof_slot, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_prof_rec_cnt, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_rp, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_drp, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_draw, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_drawidx, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_drawind, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_disp, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_dispi, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_bar, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_prof_state, 1, __ATOMIC_RELEASE);
+        }
+    }
     if (win_start_ns == 0) {
         win_start_ns = t_end;
         last_ns = t_end;
@@ -806,6 +2246,48 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetBlendConstants, host_fn);
     } else if (strcmp(name, "vkCmdSetFragmentShadingRateKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetFragmentShadingRateKHR, host_fn);
+    } else if ((vk_prof_enabled() || vk_no_zpre_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCreateShaderModule") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_opt_CreateShaderModule, host_fn);
+    } else if ((vk_prof_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCreateComputePipelines") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_opt_CreateComputePipelines, host_fn);
+    } else if ((vk_vrs_mode() > 0 || vk_no_zpre_enabled() || vk_prof_enabled() >= 2) && strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_opt_CreateGraphicsPipelines, host_fn);
+    } else if ((vk_prof_enabled() || vk_cp_opt_active() || vk_no_zpre_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCmdBindPipeline") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_opt_CmdBindPipeline, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkAllocateCommandBuffers") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_AllocateCommandBuffers, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCreateRenderPass") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CreateRenderPass, host_fn);
+    } else if (vk_hooks_active() && (strcmp(name, "vkCreateRenderPass2") == 0 || strcmp(name, "vkCreateRenderPass2KHR") == 0)) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CreateRenderPass2, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCreateFramebuffer") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CreateFramebuffer, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdBeginRenderPass") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdBeginRenderPass, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdEndRenderPass") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdEndRenderPass, host_fn);
+    } else if (vk_hooks_active() && (strcmp(name, "vkCmdBeginRenderPass2") == 0 || strcmp(name, "vkCmdBeginRenderPass2KHR") == 0)) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdBeginRenderPass2, host_fn);
+    } else if (vk_hooks_active() && (strcmp(name, "vkCmdEndRenderPass2") == 0 || strcmp(name, "vkCmdEndRenderPass2KHR") == 0)) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdEndRenderPass2, host_fn);
+    } else if (vk_prof_enabled() && (strcmp(name, "vkCmdBeginRendering") == 0 || strcmp(name, "vkCmdBeginRenderingKHR") == 0)) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdBeginRendering, host_fn);
+    } else if (vk_prof_enabled() && (strcmp(name, "vkCmdEndRendering") == 0 || strcmp(name, "vkCmdEndRenderingKHR") == 0)) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdEndRendering, host_fn);
+    } else if ((vk_prof_enabled() || vk_half_fog_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled()) && strcmp(name, "vkCmdDispatch") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDispatch, host_fn);
+    } else if ((vk_prof_enabled() || vk_cp_opt_active()) && strcmp(name, "vkCmdDispatchIndirect") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDispatchIndirect, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdDraw") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDraw, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdDrawIndexed") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDrawIndexed, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdDrawIndirect") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDrawIndirect, host_fn);
+    } else if (vk_hooks_active() && strcmp(name, "vkCmdDrawIndexedIndirect") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDrawIndexedIndirect, host_fn);
+    } else if (vk_prof_enabled() && strcmp(name, "vkCmdPipelineBarrier") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_prof_CmdPipelineBarrier, host_fn);
     } else TRY_REG_VK_DIR(1, vkEndCommandBuffer)
     TRY_REG_VK_DIR(1, vkCmdEndRenderPass)
     TRY_REG_VK_DIR(1, vkCmdEndRendering)

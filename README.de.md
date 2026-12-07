@@ -14,21 +14,28 @@ Ein unabhängiger, **100 % Clean-Room Dual-Mode**-Android-Port (`arm64-v8a`) (**
 |---|---|
 | **Dual-Mode Dynarec & JIT** (`jit/`) | Rust-Register-Pinned **ARM64 Dynarec (`v15`)** + **Cranelift**-Fallback (`iced-x86`), 8-Argument-`fast_sysv`-Aufrufe, direktes Hardware-`BL`/`B`- & ELF-PLT-Chaining, automatische ARM64-`LDAR`/`STLR`-TSO-Absicherung + LSE-Atomics für `LOCK`/Atomic-Funktionen, `.eh_frame` / `PT_GNU_EH_FRAME` (374.589 FDEs) und persistenter, ASLR-sicherer Disk-Cache (`bg3jit-v15-*.bin`). Unterstützt On-Device **Lazy JIT** und Host **Self-Build AOT (`bg3-aot`)** mit nahtlosem Lazy-JIT-Fallback. |
 | **ELF64- & SysV-ABI-Runtime** (`runtime/`) | Lädt `bg3`, `libOsiris.so` und `libBink2x64.so` an festen virtuellen Adressen (`0x140000000`, `0x150000000`, `0x158000000`), löst 320.407 dynamische Relocations auf, brückt glibc/pthreads/TLS (`FS:`-Basis), 8-Kern-Pinning & 60-FPS-Pacer, übersetzt `MADV_FREE` → `MADV_DONTNEED` für sofortiges `mimalloc`-PSS-Reclaim, aktiviert BG3s natives Handheld-Profil (`SteamDeck=1`) und passt Allocator-Hints an Androids 39-Bit-VA-Raum an. |
-| **Grafik** (`runtime/src/vk_bridge.c`) | Direkte native **Vulkan-1.3**-Bridge (`libvulkan.so`) inkl. `libadrenotools` Custom-Vulkan-Treiber-Import (`.zip`/`.so`), übersetzt `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtert Adreno-830-Subgroup-/FP16-Quirks, begrenzt gemeldeten Unified-VRAM auf 6 GiB und stabilisiert die Swapchain (`VK_SUBOPTIMAL_KHR`, 720p/900p/1080p-Limit). |
+| **Grafik** (`runtime/src/vk_bridge.c`) | Direkte native **Vulkan-1.3**-Bridge (`libvulkan.so`) inkl. `libadrenotools` Custom-Vulkan-Treiber-Import (`.zip`/`.so`), übersetzt `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtert Adreno-830-Subgroup-/FP16-Quirks, selektives Hardware-VRS (`VK_KHR_fragment_shading_rate`), UBWC-G-Buffer-Kompression & Read-Only-Depth `STORE_OP_DONT_CARE`, Alpha-Test-sichere Adreno-LRZ-Depth-Prepass-Elimination, zeitlich gestaffelte Schatten- & Nebel-/VT-Compute-Amortisierung, begrenzt gemeldeten Unified-VRAM auf 6 GiB und stabilisiert die Swapchain (`VK_SUBOPTIMAL_KHR`, 720p/900p/1080p-Limit). |
 | **Audio** (`runtime/src/pulse_bridge.c`, `alsa_bridge.c`) | In-Process PulseAudio- (`libpulse.so.0`) und ALSA- (`libasound.so.2`) Bridges, die Wwise-Audio (48 kHz Stereo Float32) direkt in einen lock-freien **AAudio-MMAP**-Ringpuffer (`LOW_LATENCY`, `nice -16`) streamen. |
 | **Eingabe & Fenster** (`runtime/src/sdl2_bridge.c`, `android/`) | Vollständige 71-Funktionen-SDL2-Bridge mit nativer Hardware-Gamepad-Unterstützung (`SDL_CONTROLLERDEVICEADDED`, Sticks, Trigger, Steuerkreuz, Tasten), Touch-zu-Maus-Steuerung und automatischem virtuellem Overlay, das sich bei angeschlossenem Hardware-Controller automatisch ausblendet. |
-| **Launcher** (`android/`) | Zweisprachiger **DE / EN** Android-Launcher mit Auflösungs-Auswahl (720p / 900p / 1080p), 60-FPS- / Ausgewogen- / Eigene-Profilen, Savegame-Import/Export (`.lsv`/`.zip`), Custom-Vulkan-Treiber-Import (`.zip`/`.so`), Ordner-/ZIP64-Importer, JIT-Cache-Verwaltung, **Protokoll kopieren** und **Log für GitHub exportieren** via Android SAF. |
+| **Launcher** (`android/`) | Zweisprachiger **DE / EN** Android-Launcher mit Auflösungs-Auswahl (720p / 900p / 1080p), 60-FPS- / Nativ (Ohne FSR)- / Ausgewogen- / Eigene-Profilen, Savegame-Import/Export (`.lsv`/`.zip`), Custom-Vulkan-Treiber-Import (`.zip`/`.so`), Ordner-/ZIP64-Importer, JIT-Cache-Verwaltung, **Protokoll kopieren** und **Log für GitHub exportieren** via Android SAF. |
 
 ---
 
-## Verifizierte Hardware-Performance (AYN Odin 3 · `v0.2.0` / `v15`-Dynarec)
+## Verifizierte Hardware-Performance (AYN Odin 3 · `v0.2.2`)
 
-End-to-End getestet auf **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, `1280×720`, Vulkan 1.3):
+End-to-End getestet auf **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, System-Adreno-Vulkan-1.3-Treiber):
 
-- **3D-Hauptmenü:** gelockte **60,0 FPS** (`16,7 ms` Framezeit, `4 ms` aktive CPU-Arbeit, **81 % User-CPU / 692 % Idle**, **48 % GPU**)
-- **Akt 3 Baldur's Gate Unterstadt (stark gemoddetes Savegame, 99 aktive Mods, 6 Party + 2 Beschwörungen):** **51,1–52,9 FPS** live (**54,5 FPS** pausiert), **67–70 % GPU-Last** (`wait=0.0 ms`), **359–392 % User-CPU / 362–396 % Idle** über 8 Kerne, **99,81 % Dynarec-Abdeckung** über `165.744` Funktionen
+- **Natives `1920×1080` OHNE FSR (`v0.2.2`, Profil `Nativ (Ohne FSR)`):**
+  - **3D-Hauptmenü:** **48,6 FPS** (`19,99 ms` GPU, `p95 = 21,5 ms`, zuvor `35,4 FPS`, **+37 %**)
+  - **Akt 3 Baldur's Gate Unterstadt (`Umberlees Haus`, 6 Party + Mods):** **39,1–40,4 FPS** dauerhaft (`p95 = 26,4–27,7 ms`, **~2×** so schnell wie die `19,3-FPS`-Baseline in `v0.2.1`)
+  - **Akt 3 (`Wyrmbrücke`):** **40,0–45,9 FPS** (zuvor `22,8 FPS`, **+75 % bis +101 %**)
+- **`1280×720` (Profil `60 FPS Leistung`, `v15`-Dynarec):**
+  - **3D-Hauptmenü:** gelockte **60,0 FPS** (`16,7 ms` Framezeit, `4 ms` aktive CPU-Arbeit, **81 % User-CPU / 692 % Idle**, **48 % GPU**)
+  - **Akt 3 Baldur's Gate Unterstadt (stark gemoddetes Savegame, 99 aktive Mods, 6 Party + 2 Beschwörungen):** **51,1–52,9 FPS** live (**54,5 FPS** pausiert), **67–70 % GPU-Last** (`wait=0.0 ms`), **359–392 % User-CPU / 362–396 % Idle** über 8 Kerne, **99,81 % Dynarec-Abdeckung** über `165.744` Funktionen
 - **Audio:** 48 kHz Stereo Float32 über In-Process-PulseAudio → **AAudio MMAP** (`0` Underruns)
 - **Steuerung:** Nahtloser automatischer Wechsel zwischen nativem **Xbox-/Steam-Deck-Controller-UI** (Kreismenüs, Sticks, Trigger, Tasten) und **Touch-zu-Maus PC-Hotbar-UI**
+
+> **Erweiterte Vulkan-Overrides (`debug.bg3.env` / Umgebungsvariablen):** Alle `v0.2.2`-GPU-Optimierungen sind unter Android standardmäßig aktiv und lassen sich einzeln steuern: `BG3_VRS=0|1|2` (Standard `2`), `BG3_UBWC=0|1` (Standard `1`), `BG3_NO_ZPRE=0|1` (Standard `1`), `BG3_SHAD=0|1|2` (Standard `2`), `BG3_HALF_FOG=0|1` (Standard `1`), `BG3_VT_AMORT=0|1` (Standard `1`).
 
 | Launcher (DE / EN) | Hauptmenü (Controller-UI) |
 |---|---|

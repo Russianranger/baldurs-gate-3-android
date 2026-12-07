@@ -2,6 +2,24 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.2] - 2026-12-07
+
+### Added & Optimized (Native 1920×1080 Without FSR)
+- **Hardware Vulkan/Adreno GPU Optimization Suite (`runtime/src/vk_bridge.c`, enabled by default on Android with automatic GPU feature detection and env overrides):**
+  - **Selective Hardware VRS (`BG3_VRS=2`):** Enables `VK_KHR_fragment_shading_rate` (when `pipelineFragmentShadingRate` is supported) at `2×2` on heavy 1080p G-Buffer & HDR transparent passes while keeping Depth Prepass, geometry silhouettes, and UI/text at native `1×1` (`1920×1080`).
+  - **UBWC Compression & Read-Only Depth `STORE_OP_DONT_CARE` (`BG3_UBWC=1`):** Strips unused `VK_IMAGE_USAGE_STORAGE_BIT` from full-res `R8G8B8A8_UNORM` G-Buffer targets (unlocking Adreno UBWC compression, cutting G-Buffer pass time nearly in half) and avoids unnecessary Adreno GMEM→RAM depth flushes on strictly read-only depth attachments.
+  - **Alpha-Test-Safe Adreno LRZ Depth-Prepass Elimination (`BG3_NO_ZPRE=1`):** Scans fragment SPIR-V (`OpKill`/`OpDemoteToHelperInvocation`) to skip opaque back-face-culled Depth Prepass draws (patching opaque G-Buffer pipelines to direct reverse-Z `GREATER_OR_EQUAL` + depth write) while preserving exact prepass cutouts for alpha-tested & double-sided foliage, grass, vines, hair, and flags.
+  - **Staggered Temporal Shadow Amortization (`BG3_SHAD=2`):** Clones `LOAD`-op shadow render passes (`D16_UNORM` cascades & `D32_SFLOAT` point-light shadows) and staggers cascade updates across frames for smooth `p95` frame pacing.
+  - **Half-Rate 3D Volumetric Fog Froxels (`BG3_HALF_FOG=1`) & Amortized Virtual Texture Feedback (`BG3_VT_AMORT=1`):** Runs 3D fog froxel compute passes every 2nd frame and previous-frame VT feedback compute every 3rd frame.
+  - **Measured on AYN Odin 3 (native `1920×1080`, NO FSR, System Adreno 830 driver):**
+    - Act 3 Lower City (`Umberlees Haus`, 6 party + mods): **39.1–40.4 FPS** sustained (`p95 = 26.4–27.7 ms`, ~2× faster than the `19.3 FPS` baseline).
+    - Act 3 (`Wyrmbrücke`): `22.8 FPS` → **40.0–45.9 FPS** (+75% to +101%).
+    - 3D Main Menu: `35.4 FPS` → **48.6 FPS** (+37%).
+- **Launcher `Native (No FSR)` / `Nativ (Ohne FSR)` Preset (`SaveManager.java`, `Launcher.java`):**
+  - Dedicated preset writing Low quality + `AntiAliasing=0`, `CASEnabled=0`, and `ResolutionUpscaleType=0` at the user's selected resolution cap (`720p` / `900p` / `1080p`), preserving existing saved preset indices.
+- **Launcher UI Polish (`Launcher.java`):**
+  - Moved **Export Log (GitHub)** / **Log für GitHub exportieren** onto the bottom button row so German button labels stay on a single clean line.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
