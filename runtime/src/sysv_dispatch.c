@@ -297,6 +297,19 @@ uint64_t bg3_lookup_or_register_import(const char *sym_name) {
     return va;
 }
 
+void bg3_sync_trampolines_to_jit(void) {
+    pthread_mutex_lock(&g_tramp_lock);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < g_tramp_count; i++) {
+        if (g_tramps[i].fn != NULL) {
+            w64_jit_register_direct(tramp_va_for_idx(i), (const void *)g_tramps[i].fn);
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&g_tramp_lock);
+    LOGI("Registered %u direct host shims into JIT CodeTable", count);
+}
+
 const char *bg3_tramp_name(uint64_t target) {
     if (target >= BG3_TRAMP_BASE && target < BG3_TRAMP_BASE + (uint64_t)MAX_TRAMPS * BG3_TRAMP_STRIDE) {
         uint64_t diff = target - BG3_TRAMP_BASE;
@@ -421,7 +434,7 @@ int32_t bg3_syscall_dispatch(SeCpu *c) {
             res = 0; /* no-op for crashpad signal handlers */
             break;
         case 24: /* sched_yield */
-            sched_yield();
+            bg3_smart_yield();
             res = 0;
             break;
         case 39: /* getpid */
@@ -452,14 +465,20 @@ int32_t bg3_syscall_dispatch(SeCpu *c) {
         case 157: /* prctl */
             res = 0;
             break;
-        case 186: /* gettid */
-            res = (int64_t)syscall(SYS_gettid);
+        case 186: /* gettid */ {
+            Bg3ThreadState *ts = bg3_current_thread();
+            res = (int64_t)(ts ? ts->tid : (int)syscall(SYS_gettid));
             break;
+        }
         case 202: /* futex */
+        {
+            extern uint64_t g_bg3_futex_cnt;
+            __atomic_fetch_add(&g_bg3_futex_cnt, 1, __ATOMIC_RELAXED);
             res = syscall(SYS_futex, (uint32_t *)(uintptr_t)a0, (int)a1, (uint32_t)a2,
                           (const struct timespec *)(uintptr_t)a3, (uint32_t *)(uintptr_t)a4, (uint32_t)a5);
             if (res < 0) res = -errno;
             break;
+        }
         case 228: /* clock_gettime */
             res = clock_gettime((clockid_t)a0, (struct timespec *)(uintptr_t)a1);
             if (res < 0) res = -errno;

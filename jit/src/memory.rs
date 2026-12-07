@@ -45,9 +45,11 @@ pub enum HelperId {
     Unsupported = 20,
     CallNtDirect = 21,
     Syscall = 22,
+    CodeTableSlots = 23,
+    FinishDirectCall = 24,
 }
 
-pub const HELPER_COUNT: usize = 23;
+pub const HELPER_COUNT: usize = 25;
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -76,6 +78,8 @@ pub fn helper_address(id: u16) -> Option<u64> {
         20 => se_jit_unsupported as *const () as usize,
         21 => se_jit_call_nt_direct as *const () as usize,
         22 => se_jit_syscall as *const () as usize,
+        23 => crate::code_table_slots_ptr() as usize,
+        24 => se_jit_finish_direct_call as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -488,6 +492,24 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
         rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
     }
     cpu.call_depth -= 1;
+    if rc != SE_OK {
+        return rc;
+    }
+    if cpu.rip != resume {
+        return SE_TAIL_PENDING;
+    }
+    SE_OK
+}
+
+/// Cold tail/error completion helper for inline direct/indirect JIT calls (no call_depth change).
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn se_jit_finish_direct_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
+    let cpu = &mut *c;
+    while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
+        let next = cpu.rip;
+        rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
+    }
     if rc != SE_OK {
         return rc;
     }

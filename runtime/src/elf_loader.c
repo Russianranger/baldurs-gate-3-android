@@ -411,6 +411,7 @@ int bg3_elf_load_all(const char *bin_dir, const char *cache_dir) {
     for (int i = 0; i < g_image_count; i++) {
         relocate_image(&g_images[i]);
     }
+    bg3_sync_trampolines_to_jit();
     return 0;
 }
 
@@ -451,8 +452,15 @@ int bg3_elf_run_main(const char *game_dir, const char *user_dir, int argc, char 
     setenv("XDG_STATE_HOME", user_dir, 1);
     setenv("HOME", user_dir, 1);
 #ifdef __ANDROID__
-    /* Activate BG3's native handheld/Steam Deck memory & graphics preset + controller defaults. */
-    setenv("SteamDeck", "1", 1);
+    /* Activate BG3's native handheld/Steam Deck memory & controller defaults unless explicitly overridden. */
+    {
+        const char *sd = getenv("BG3_STEAMDECK");
+        if (!sd || strcmp(sd, "0") != 0) {
+            setenv("SteamDeck", "1", 1);
+        } else {
+            unsetenv("SteamDeck");
+        }
+    }
 #endif
 
     /* Change working directory to bin_dir (or game_dir) as expected by Steam Deck Linux bg3. */

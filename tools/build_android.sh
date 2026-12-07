@@ -60,7 +60,7 @@ for src in \
   "$ROOT/runtime/src/stubs_shim.c" \
   "$ROOT/android/native/android_main.c"; do
   obj="$ROOT/build/obj/$(basename "$src" .c).o"
-  "$CLANG" -fPIC -O2 -g -Wall -Wextra -Wno-unused-parameter \
+  "$CLANG" -fPIC -O3 -g -Wall -Wextra -Wno-unused-parameter \
     -I"$ROOT/runtime/include" -c "$src" -o "$obj"
   C_OBJS="$C_OBJS $obj"
 done

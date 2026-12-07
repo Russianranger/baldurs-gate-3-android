@@ -3,7 +3,9 @@ package ch.plum.bg3;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -40,6 +42,7 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        requestHighRefreshRate();
         hideSystemUi();
 
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
@@ -61,6 +64,11 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         if (mode == 2) { maxW = 1920; maxH = 1080; }
         else if (mode == 1) { maxW = 1600; maxH = 900; }
         else { maxW = 1280; maxH = 720; }
+
+        int preset = prefs.getInt(Launcher.PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
+        SaveManager.applyPerformancePreset(this, preset, maxW, maxH);
+        nativeSetEnv("BG3_PRESENT_MODE", preset == SaveManager.PRESET_CUSTOM ? "" : "mailbox");
+        nativeSetEnv("BG3_STEAMDECK", preset == SaveManager.PRESET_CUSTOM ? "1" : "0");
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -95,6 +103,38 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         return false;
     }
 
+    private void requestHighRefreshRate() {
+        try {
+            Display disp = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (disp == null) return;
+            Display.Mode best = null;
+            for (Display.Mode m : disp.getSupportedModes()) {
+                if (best == null || m.getRefreshRate() > best.getRefreshRate()) {
+                    best = m;
+                }
+            }
+            if (best != null) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredDisplayModeId = best.getModeId();
+                getWindow().setAttributes(lp);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void applySurfaceFrameRate(Surface surf) {
+        if (surf == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surf.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ALWAYS);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surf.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void hideSystemUi() {
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -113,6 +153,7 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        applySurfaceFrameRate(holder.getSurface());
         if (!started) {
             started = true;
             nativeStart(Launcher.gameDir(this).getAbsolutePath(),

@@ -156,7 +156,9 @@ int32_t w64_jit_init(uint64_t image_base, const uint8_t *image_bytes, size_t ima
 int32_t w64_jit_add_image(uint64_t image_base, const uint8_t *image_bytes, size_t image_size);
 int32_t w64_jit_call(SeCpu *c, uint64_t target);
 int32_t w64_jit_call_raw(SeCpu *c, uint64_t target);
+void w64_jit_register_direct(uint64_t target, const void *host_fn);
 void w64_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
+void bg3_sync_trampolines_to_jit(void);
 uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
 
 /* Host-side BG3 ELF runtime & SysV dispatch API. */
@@ -191,6 +193,7 @@ uint64_t bg3_resolve_data_import(const char *sym_name);
 const char *bg3_tramp_name(uint64_t target);
 int32_t bg3_dispatch(SeCpu *c, uint64_t target);
 int32_t bg3_syscall_dispatch(SeCpu *c);
+void bg3_smart_yield(void);
 
 /* Call a guest x86-64 function from host C code and return RAX. */
 uint64_t bg3_call_guest(SeCpu *c, uint64_t guest_fn,

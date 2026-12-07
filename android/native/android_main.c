@@ -5,6 +5,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
@@ -218,16 +219,34 @@ static void android_crash_handler(int sig, siginfo_t *si, void *uctx) {
     uint64_t gva = w64_jit_lookup_host_pc(pc, &off);
     Bg3ThreadState *ts = bg3_current_thread();
     const char *tn = ts ? bg3_tramp_name(ts->cpu.rip) : NULL;
-    char msg[512];
-    snprintf(msg, sizeof(msg),
-             "[CRASH] sig=%d addr=%p host_pc=0x%zx jit_guest_fn=0x%llx+0x%zx rip=0x%llx (%s) rdi=0x%llx rsi=0x%llx rdx=0x%llx rsp=0x%llx",
-             sig, si->si_addr, pc, (unsigned long long)gva, off,
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    dladdr((void *)pc, &dli);
+    char msg[960];
+    int n = snprintf(msg, sizeof(msg),
+             "[CRASH] sig=%d addr=%p host_pc=0x%zx (%s!%s+0x%zx) jit_guest_fn=0x%llx+0x%zx rip=0x%llx (%s) rdi=0x%llx rsi=0x%llx rdx=0x%llx rsp=0x%llx",
+             sig, si->si_addr, pc,
+             dli.dli_fname ? dli.dli_fname : "?",
+             dli.dli_sname ? dli.dli_sname : "?",
+             dli.dli_saddr ? (pc - (size_t)dli.dli_saddr) : 0,
+             (unsigned long long)gva, off,
              ts ? (unsigned long long)ts->cpu.rip : 0ULL,
              tn ? tn : "guest",
              ts ? (unsigned long long)ts->cpu.r[R_RDI] : 0ULL,
              ts ? (unsigned long long)ts->cpu.r[R_RSI] : 0ULL,
              ts ? (unsigned long long)ts->cpu.r[R_RDX] : 0ULL,
              ts ? (unsigned long long)ts->cpu.r[R_RSP] : 0ULL);
+    if (gva >= 0x100000000ULL && n > 0 && n < (int)sizeof(msg) - 80) {
+        const uint8_t *gb = (const uint8_t *)(uintptr_t)gva;
+        n += snprintf(msg + n, sizeof(msg) - (size_t)n, " x86=");
+        for (int i = 0; i < 24 && n < (int)sizeof(msg) - 4; i++) {
+            n += snprintf(msg + n, sizeof(msg) - (size_t)n, "%02x", gb[i]);
+        }
+    }
+    if (ts && ts->cpu.r[R_RSP] >= 0x100000000ULL && n > 0 && n < (int)sizeof(msg) - 48) {
+        uint64_t ra0 = *(const uint64_t *)(uintptr_t)ts->cpu.r[R_RSP];
+        n += snprintf(msg + n, sizeof(msg) - (size_t)n, " [rsp]=0x%llx", (unsigned long long)ra0);
+    }
     LOGE("%s", msg);
     if (g_crash_log_path[0]) {
         FILE *f = fopen(g_crash_log_path, "w");

@@ -1193,7 +1193,12 @@ static int32_t shim_setrlimit64(SeCpu *c) { return sysv_ret(c, 0); }
 static int32_t shim_getrusage(SeCpu *c) { return sysv_ret(c, (uint64_t)(int64_t)getrusage((int)SYSV_ARG0(c), (struct rusage *)(uintptr_t)SYSV_ARG1(c))); }
 static int32_t shim_getpriority(SeCpu *c) { return sysv_ret(c, (uint64_t)(int64_t)getpriority((int)SYSV_ARG0(c), (id_t)SYSV_ARG1(c))); }
 static int32_t shim_setpriority(SeCpu *c) { return sysv_ret(c, 0); }
-static int32_t shim_sched_yield(SeCpu *c) { sched_yield(); return sysv_ret(c, 0); }
+extern uint64_t g_bg3_yield_cnt;
+extern uint64_t g_bg3_futex_cnt;
+static int32_t shim_sched_yield(SeCpu *c) {
+    bg3_smart_yield();
+    return sysv_ret(c, 0);
+}
 static int32_t shim_sched_get_priority_max(SeCpu *c) { return sysv_ret(c, (uint64_t)sched_get_priority_max((int)SYSV_ARG0(c))); }
 static int32_t shim_sched_get_priority_min(SeCpu *c) { return sysv_ret(c, (uint64_t)sched_get_priority_min((int)SYSV_ARG0(c))); }
 static int32_t shim_sched_getscheduler(SeCpu *c) { return sysv_ret(c, 0); }
@@ -1245,8 +1250,12 @@ static int32_t shim_syscall_fn(SeCpu *c) {
         if (r < 0) sync_errno();
         return sysv_ret(c, (uint64_t)(int64_t)r);
     }
-    if (nr == 186) return sysv_ret(c, (uint64_t)syscall(SYS_gettid));
+    if (nr == 186) {
+        Bg3ThreadState *ts = bg3_current_thread();
+        return sysv_ret(c, (uint64_t)(ts ? ts->tid : (int)syscall(SYS_gettid)));
+    }
     if (nr == 202) {
+        __atomic_fetch_add(&g_bg3_futex_cnt, 1, __ATOMIC_RELAXED);
         long r = syscall(SYS_futex, (uint32_t *)(uintptr_t)a0, (int)a1, (uint32_t)a2,
                          (const struct timespec *)(uintptr_t)a3, (uint32_t *)(uintptr_t)a4, (uint32_t)a5);
         if (r < 0) sync_errno();
@@ -1286,12 +1295,45 @@ static int32_t shim_gettimeofday(SeCpu *c) {
 }
 static int32_t shim_time(SeCpu *c) { return sysv_ret(c, (uint64_t)time((time_t *)(uintptr_t)SYSV_ARG0(c))); }
 static int32_t shim_clock(SeCpu *c) { return sysv_ret(c, (uint64_t)clock()); }
+extern int g_bg3_present_tid;
+extern uint64_t g_bg3_present_sleep_ns;
 static int32_t shim_nanosleep(SeCpu *c) {
+    struct timespec t0, t1;
+    int track = 0;
+#ifdef __ANDROID__
+    int ptid = __atomic_load_n(&g_bg3_present_tid, __ATOMIC_RELAXED);
+    if (ptid != 0 && (int)gettid() == ptid) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        track = 1;
+    }
+#endif
     int r = nanosleep((const struct timespec *)(uintptr_t)SYSV_ARG0(c), (struct timespec *)(uintptr_t)SYSV_ARG1(c));
+    if (track) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+        __atomic_fetch_add(&g_bg3_present_sleep_ns, dt, __ATOMIC_RELAXED);
+    }
     if (r < 0) sync_errno();
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
-static int32_t shim_usleep(SeCpu *c) { return sysv_ret(c, (uint64_t)(int64_t)usleep((useconds_t)SYSV_ARG0(c))); }
+static int32_t shim_usleep(SeCpu *c) {
+    struct timespec t0, t1;
+    int track = 0;
+#ifdef __ANDROID__
+    int ptid = __atomic_load_n(&g_bg3_present_tid, __ATOMIC_RELAXED);
+    if (ptid != 0 && (int)gettid() == ptid) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        track = 1;
+    }
+#endif
+    int r = usleep((useconds_t)SYSV_ARG0(c));
+    if (track) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+        __atomic_fetch_add(&g_bg3_present_sleep_ns, dt, __ATOMIC_RELAXED);
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
 static int32_t shim_sleep(SeCpu *c) { return sysv_ret(c, (uint64_t)sleep((unsigned int)SYSV_ARG0(c))); }
 static int32_t shim_localtime(SeCpu *c) { return sysv_ret(c, (uint64_t)(uintptr_t)localtime((const time_t *)(uintptr_t)SYSV_ARG0(c))); }
 static int32_t shim_localtime_r(SeCpu *c) { return sysv_ret(c, (uint64_t)(uintptr_t)localtime_r((const time_t *)(uintptr_t)SYSV_ARG0(c), (struct tm *)(uintptr_t)SYSV_ARG1(c))); }

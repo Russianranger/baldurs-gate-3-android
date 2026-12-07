@@ -201,6 +201,18 @@ static int32_t shim_SDL_GetClosestDisplayMode(SeCpu *c) {
     return sysv_ret(c, (uint64_t)(uintptr_t)out);
 }
 
+static void push_window_event(uint8_t win_ev, int32_t d1, int32_t d2) {
+    Bg3SDLEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = 0x200u; /* SDL_WINDOWEVENT */
+    uint32_t wid = (uint32_t)g_win_id;
+    memcpy(ev.data + 0, &wid, 4);
+    ev.data[4] = win_ev;
+    memcpy(ev.data + 8, &d1, 4);
+    memcpy(ev.data + 12, &d2, 4);
+    bg3_sdl_push_event(&ev);
+}
+
 static int32_t shim_SDL_CreateWindow(SeCpu *c) {
     const char *title = (const char *)(uintptr_t)SYSV_ARG0(c);
     int w = (int)SYSV_ARG3(c);
@@ -208,6 +220,11 @@ static int32_t shim_SDL_CreateWindow(SeCpu *c) {
     refresh_surface_dims();
     g_win_created = 1;
     LOGI("SDL_CreateWindow(\"%s\", req=%dx%d -> actual=%dx%d)", title ? title : "", w, h, g_win_w, g_win_h);
+    /* Notify BG3 that the window is shown, active, and focused (prevents 30-FPS unfocused throttling!). */
+    push_window_event(1 /* SDL_WINDOWEVENT_SHOWN */, 0, 0);
+    push_window_event(3 /* SDL_WINDOWEVENT_EXPOSED */, 0, 0);
+    push_window_event(10 /* SDL_WINDOWEVENT_ENTER */, 0, 0);
+    push_window_event(12 /* SDL_WINDOWEVENT_FOCUS_GAINED */, 0, 0);
     /* Re-emit controller attach once window exists in case initial queue was flushed. */
     if (g_controller_connected) {
         Bg3SDLEvent ev;
@@ -249,9 +266,16 @@ static int32_t shim_SDL_SetWindowFullscreen(SeCpu *c) { return sysv_ret(c, 0); }
 static int32_t shim_SDL_SetWindowOpacity(SeCpu *c) { return sysv_ret(c, 0); }
 static int32_t shim_SDL_SetWindowGrab(SeCpu *c) { g_win_grab = (int)SYSV_ARG1(c); return sysv_ret_void(c); }
 static int32_t shim_SDL_GetWindowGrab(SeCpu *c) { return sysv_ret(c, (uint64_t)g_win_grab); }
-static int32_t shim_SDL_ShowWindow(SeCpu *c) { return sysv_ret_void(c); }
+static int32_t shim_SDL_ShowWindow(SeCpu *c) {
+    push_window_event(1 /* SHOWN */, 0, 0);
+    push_window_event(12 /* FOCUS_GAINED */, 0, 0);
+    return sysv_ret_void(c);
+}
 static int32_t shim_SDL_HideWindow(SeCpu *c) { return sysv_ret_void(c); }
-static int32_t shim_SDL_RaiseWindow(SeCpu *c) { return sysv_ret_void(c); }
+static int32_t shim_SDL_RaiseWindow(SeCpu *c) {
+    push_window_event(12 /* FOCUS_GAINED */, 0, 0);
+    return sysv_ret_void(c);
+}
 static int32_t shim_SDL_RestoreWindow(SeCpu *c) { return sysv_ret_void(c); }
 static int32_t shim_SDL_MinimizeWindow(SeCpu *c) { return sysv_ret_void(c); }
 
@@ -457,6 +481,7 @@ void bg3_register_sdl2_shims(void) {
 
     bg3_register_trampoline("SDL_PollEvent", shim_SDL_PollEvent);
     bg3_register_trampoline("SDL_GetMouseFocus", shim_SDL_GetMouseFocus);
+    bg3_register_trampoline("SDL_GetKeyboardFocus", shim_SDL_GetMouseFocus);
     bg3_register_trampoline("SDL_GetGlobalMouseState", shim_SDL_GetGlobalMouseState);
     bg3_register_trampoline("SDL_WarpMouseInWindow", shim_SDL_WarpMouseInWindow);
     bg3_register_trampoline("SDL_ShowCursor", shim_SDL_ShowCursor);

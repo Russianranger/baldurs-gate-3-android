@@ -46,4 +46,18 @@
     <string name="drv_err_read">Could not import driver: %1$s</string>
     <string name="btn_copy_log">Copy Log (100 Lines)</string>
     <string name="status_log_copied">Diagnostic header and last 100 log lines copied to clipboard.</string>
+    <string name="btn_perf_preset">Preset: %1$s</string>
+    <string name="preset_perf_60">60 FPS Performance</string>
+    <string name="preset_balanced">Balanced</string>
+    <string name="preset_custom">Custom (In-Game)</string>
+    <string name="btn_import_save">Import Save (.lsv/.zip)</string>
+    <string name="btn_export_saves">Export Saves (.zip)</string>
+    <string name="save_importing">Importing savegame …</string>
+    <string name="save_exporting">Exporting savegames …</string>
+    <string name="save_imported">Imported %1$d savegame(s) into Story profile.</string>
+    <string name="save_exported">Exported %1$d save file(s) to ZIP archive.</string>
+    <string name="save_export_empty">No savegames found to export yet.</string>
+    <string name="save_err_invalid">Unsupported file. Pick a Baldur\'s Gate 3 .lsv save or a .zip archive.</string>
+    <string name="save_err_none_in_zip">No .lsv savegame found inside this ZIP archive.</string>
+    <string name="save_err_io">Save operation failed: %1$s</string>
 </resources>

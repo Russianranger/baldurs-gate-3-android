@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -71,6 +73,136 @@ static int32_t vk_generic_tramp(SeCpu *c, void *ctx) {
     );
     return sysv_ret(c, r);
 }
+
+/* Exact-arity zero-stack-read fast thunks for hot per-frame vkCmd* / vkQueue* calls. */
+typedef uint64_t (*VkFn1)(uint64_t);
+typedef uint64_t (*VkFn2)(uint64_t, uint64_t);
+typedef uint64_t (*VkFn3)(uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*VkFn4)(uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*VkFn5)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*VkFn6)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*VkFn8)(uint64_t, uint64_t, uint64_t, uint64_t,
+                          uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*VkFn10)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                           uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+/* Direct 1-arg CodeTable thunks for hot per-frame Vulkan functions:
+ * JIT callers hit the inline 1-slot CodeTable fast-path and BLR straight here
+ * with zero Rust helper frame, zero call_depth churn, and zero bg3_dispatch lookup! */
+#define DEF_VK_DIR1(fnname) \
+    static VkFn1 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c))); \
+    }
+#define DEF_VK_DIR2(fnname) \
+    static VkFn2 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c))); \
+    }
+#define DEF_VK_DIR3(fnname) \
+    static VkFn3 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c))); \
+    }
+#define DEF_VK_DIR4(fnname) \
+    static VkFn4 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c))); \
+    }
+#define DEF_VK_DIR5(fnname) \
+    static VkFn5 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c))); \
+    }
+#define DEF_VK_DIR6(fnname) \
+    static VkFn6 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c), SYSV_ARG5(c))); \
+    }
+#define DEF_VK_DIR8(fnname) \
+    static VkFn8 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), \
+                                          SYSV_ARG4(c), SYSV_ARG5(c), sysv_stack_arg(c, 0), sysv_stack_arg(c, 1))); \
+    }
+#define DEF_VK_DIR10(fnname) \
+    static VkFn10 g_vkd_##fnname = NULL; \
+    static int32_t vk_dir_##fnname(SeCpu *c) { \
+        return sysv_ret(c, g_vkd_##fnname(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c), \
+                                          SYSV_ARG5(c), sysv_stack_arg(c, 0), sysv_stack_arg(c, 1), \
+                                          sysv_stack_arg(c, 2), sysv_stack_arg(c, 3))); \
+    }
+
+DEF_VK_DIR1(vkEndCommandBuffer)
+DEF_VK_DIR1(vkCmdEndRenderPass)
+DEF_VK_DIR1(vkCmdEndRendering)
+DEF_VK_DIR1(vkCmdEndRenderingKHR)
+DEF_VK_DIR2(vkBeginCommandBuffer)
+DEF_VK_DIR2(vkResetCommandBuffer)
+DEF_VK_DIR2(vkCmdBeginRendering)
+DEF_VK_DIR2(vkCmdBeginRenderingKHR)
+DEF_VK_DIR2(vkCmdNextSubpass)
+DEF_VK_DIR2(vkCmdPipelineBarrier2)
+DEF_VK_DIR2(vkCmdPipelineBarrier2KHR)
+DEF_VK_DIR2(vkGetFenceStatus)
+DEF_VK_DIR3(vkCmdBindPipeline)
+DEF_VK_DIR3(vkCmdBeginRenderPass)
+DEF_VK_DIR3(vkCmdDispatchIndirect)
+DEF_VK_DIR3(vkCmdExecuteCommands)
+DEF_VK_DIR3(vkCmdEndQuery)
+DEF_VK_DIR3(vkResetFences)
+DEF_VK_DIR3(vkCmdSetStencilReference)
+DEF_VK_DIR3(vkCmdSetStencilCompareMask)
+DEF_VK_DIR3(vkCmdSetStencilWriteMask)
+DEF_VK_DIR4(vkCmdBindIndexBuffer)
+DEF_VK_DIR4(vkCmdSetViewport)
+DEF_VK_DIR4(vkCmdSetScissor)
+DEF_VK_DIR4(vkCmdDispatch)
+DEF_VK_DIR4(vkCmdBeginQuery)
+DEF_VK_DIR4(vkCmdResetQueryPool)
+DEF_VK_DIR4(vkCmdWriteTimestamp)
+DEF_VK_DIR4(vkQueueSubmit)
+DEF_VK_DIR4(vkQueueSubmit2)
+DEF_VK_DIR4(vkQueueSubmit2KHR)
+DEF_VK_DIR5(vkCmdDraw)
+DEF_VK_DIR5(vkCmdDrawIndirect)
+DEF_VK_DIR5(vkCmdDrawIndexedIndirect)
+DEF_VK_DIR5(vkCmdBindVertexBuffers)
+DEF_VK_DIR5(vkCmdCopyBuffer)
+DEF_VK_DIR5(vkCmdFillBuffer)
+DEF_VK_DIR5(vkCmdUpdateBuffer)
+static uint64_t vk_now_ns(void);
+static uint64_t g_vk_acq_acc_ns = 0;
+static uint64_t g_vk_fence_acc_ns = 0;
+int g_bg3_present_tid = 0;
+uint64_t g_bg3_present_sleep_ns = 0;
+uint64_t g_bg3_yield_cnt = 0;
+uint64_t g_bg3_futex_cnt = 0;
+
+DEF_VK_DIR5(vkUpdateDescriptorSets)
+static VkFn5 g_vkd_vkWaitForFences = NULL;
+static int32_t vk_dir_vkWaitForFences(SeCpu *c) {
+    uint64_t t0 = vk_now_ns();
+    uint64_t r = g_vkd_vkWaitForFences(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c));
+    uint64_t dt = vk_now_ns() - t0;
+    if (dt > 50000ULL) __atomic_fetch_add(&g_vk_fence_acc_ns, dt, __ATOMIC_RELAXED);
+    return sysv_ret(c, r);
+}
+DEF_VK_DIR6(vkCmdDrawIndexed)
+DEF_VK_DIR6(vkCmdPushConstants)
+DEF_VK_DIR6(vkCmdCopyBufferToImage)
+DEF_VK_DIR6(vkCmdCopyImageToBuffer)
+DEF_VK_DIR8(vkCmdBindDescriptorSets)
+DEF_VK_DIR10(vkCmdPipelineBarrier)
+
+#define TRY_REG_VK_DIR(n, fnname) \
+    if (strcmp(name, #fnname) == 0) { \
+        g_vkd_##fnname = (VkFn##n)host_fn; \
+        va = bg3_register_trampoline(tname, vk_dir_##fnname); \
+        w64_jit_register_direct(va, (const void *)vk_dir_##fnname); \
+    } else
+
+static VkPhysicalDevice g_vk_phys_dev = VK_NULL_HANDLE;
 
 typedef struct VkCheckedCtx {
     VkGenericFn fn;
@@ -282,6 +414,9 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     ci.ppEnabledLayerNames = NULL;
 
     VkResult r = fn(pd, &ci, NULL, out_dev);
+    if (r == VK_SUCCESS) {
+        g_vk_phys_dev = pd;
+    }
     LOGI("vkCreateDevice (exts=%u) -> %d (dev=%p)", ec, r, (void *)*out_dev);
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
@@ -340,6 +475,39 @@ static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
         ci.imageExtent.width = (uint32_t)g_bg3_max_width;
         ci.imageExtent.height = (uint32_t)((double)ci.imageExtent.height * scale);
     }
+    /* Query supported present modes and honor BG3_PRESENT_MODE override (e.g. mailbox/immediate). */
+    if (g_vk_gipa && g_vk_instance && g_vk_phys_dev && ci.surface) {
+        PFN_vkGetPhysicalDeviceSurfacePresentModesKHR get_pm =
+            (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)g_vk_gipa(
+                g_vk_instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (get_pm) {
+            uint32_t pm_count = 0;
+            VkPresentModeKHR pms[16];
+            if (get_pm(g_vk_phys_dev, ci.surface, &pm_count, NULL) == VK_SUCCESS && pm_count > 0) {
+                if (pm_count > 16) pm_count = 16;
+                get_pm(g_vk_phys_dev, ci.surface, &pm_count, pms);
+                char mbuf[128] = "";
+                size_t mp = 0;
+                int has_mailbox = 0, has_immediate = 0;
+                for (uint32_t i = 0; i < pm_count; i++) {
+                    if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = 1;
+                    if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = 1;
+                    mp += (size_t)snprintf(mbuf + mp, sizeof(mbuf) - mp, "%s%d", i ? "," : "", (int)pms[i]);
+                }
+                const char *pm_env = getenv("BG3_PRESENT_MODE");
+                VkPresentModeKHR req_pm = ci.presentMode;
+                if (pm_env && strcmp(pm_env, "mailbox") == 0 && has_mailbox) {
+                    ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+                    if (ci.minImageCount < 3) ci.minImageCount = 3;
+                } else if (pm_env && strcmp(pm_env, "immediate") == 0 && has_immediate) {
+                    ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                } else if (pm_env && strcmp(pm_env, "fifo") == 0) {
+                    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                }
+                LOGI("Swapchain presentModes=[%s] game_req=%d selected=%d", mbuf, (int)req_pm, (int)ci.presentMode);
+            }
+        }
+    }
 #endif
     VkResult r = fn(dev, &ci, NULL, out_sc);
     LOGI("vkCreateSwapchainKHR (%ux%u fmt=%d imgs=%u pm=%d) -> %d",
@@ -350,21 +518,25 @@ static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
 
 static int32_t vk_custom_AcquireNextImageKHR(SeCpu *c, void *ctx) {
     PFN_vkAcquireNextImageKHR fn = (PFN_vkAcquireNextImageKHR)ctx;
+    uint64_t t0 = vk_now_ns();
     VkResult r = fn((VkDevice)(uintptr_t)SYSV_ARG0(c),
                     (VkSwapchainKHR)(uintptr_t)SYSV_ARG1(c),
                     SYSV_ARG2(c),
                     (VkSemaphore)(uintptr_t)SYSV_ARG3(c),
                     (VkFence)(uintptr_t)SYSV_ARG4(c),
                     (uint32_t *)(uintptr_t)SYSV_ARG5(c));
+    __atomic_fetch_add(&g_vk_acq_acc_ns, vk_now_ns() - t0, __ATOMIC_RELAXED);
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
 
 static int32_t vk_custom_AcquireNextImage2KHR(SeCpu *c, void *ctx) {
     PFN_vkAcquireNextImage2KHR fn = (PFN_vkAcquireNextImage2KHR)ctx;
+    uint64_t t0 = vk_now_ns();
     VkResult r = fn((VkDevice)(uintptr_t)SYSV_ARG0(c),
                     (const VkAcquireNextImageInfoKHR *)(uintptr_t)SYSV_ARG1(c),
                     (uint32_t *)(uintptr_t)SYSV_ARG2(c));
+    __atomic_fetch_add(&g_vk_acq_acc_ns, vk_now_ns() - t0, __ATOMIC_RELAXED);
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
@@ -430,14 +602,92 @@ static int32_t vk_custom_CreateImage(SeCpu *c, void *ctx) {
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
 
+static uint64_t vk_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int vk_read_adreno_gpu_busy(void) {
+#ifdef __ANDROID__
+    FILE *f = fopen("/sys/class/kgsl/kgsl-3d0/gpubusy", "r");
+    if (!f) return -1;
+    unsigned long long busy = 0, total = 0;
+    int ok = (fscanf(f, "%llu %llu", &busy, &total) == 2);
+    fclose(f);
+    if (!ok || total == 0) return -1;
+    int pct = (int)((busy * 100ULL) / total);
+    return pct > 100 ? 100 : pct;
+#else
+    return -1;
+#endif
+}
+
 static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
     PFN_vkQueuePresentKHR fn = (PFN_vkQueuePresentKHR)ctx;
+#ifdef __ANDROID__
+    if (__atomic_load_n(&g_bg3_present_tid, __ATOMIC_RELAXED) == 0) {
+        __atomic_store_n(&g_bg3_present_tid, (int)gettid(), __ATOMIC_RELAXED);
+    }
+#endif
+    uint64_t t_pre = vk_now_ns();
     VkResult r = fn((VkQueue)(uintptr_t)SYSV_ARG0(c),
                     (const VkPresentInfoKHR *)(uintptr_t)SYSV_ARG1(c));
+    uint64_t t_post = vk_now_ns();
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
+
     static uint64_t frames = 0;
+    static uint64_t win_start_ns = 0;
+    static uint64_t last_ns = 0;
+    static uint64_t pres_acc_ns = 0;
+    static double dt_ms_ring[128];
+    static int win_frames = 0;
+
     frames++;
-    if (frames <= 5 || (frames % 60) == 0) {
+    if (win_start_ns == 0) {
+        win_start_ns = t_post;
+        last_ns = t_post;
+    } else {
+        double dt_ms = (double)(t_post - last_ns) / 1e6;
+        last_ns = t_post;
+        pres_acc_ns += (t_post - t_pre);
+        if (win_frames < 128) {
+            dt_ms_ring[win_frames] = dt_ms;
+        }
+        win_frames++;
+        uint64_t elapsed_ns = t_post - win_start_ns;
+        if (win_frames >= 120 || elapsed_ns >= 2000000000ULL) {
+            double sec = (double)elapsed_ns / 1e9;
+            double fps = sec > 0.001 ? ((double)win_frames / sec) : 0.0;
+            double avg_ms = win_frames > 0 ? ((sec * 1000.0) / (double)win_frames) : 0.0;
+            double pres_ms = win_frames > 0 ? ((double)pres_acc_ns / 1e6 / (double)win_frames) : 0.0;
+            int n = win_frames < 128 ? win_frames : 128;
+            /* Insertion sort small array for exact P95 & max frame time. */
+            for (int i = 1; i < n; i++) {
+                double key = dt_ms_ring[i];
+                int j = i - 1;
+                while (j >= 0 && dt_ms_ring[j] > key) {
+                    dt_ms_ring[j + 1] = dt_ms_ring[j];
+                    j--;
+                }
+                dt_ms_ring[j + 1] = key;
+            }
+            double p95_ms = n > 0 ? dt_ms_ring[(n * 95) / 100 >= n ? n - 1 : (n * 95) / 100] : 0.0;
+            double max_ms = n > 0 ? dt_ms_ring[n - 1] : 0.0;
+            double acq_ms = (double)__atomic_exchange_n(&g_vk_acq_acc_ns, 0, __ATOMIC_RELAXED) / 1e6 / (double)win_frames;
+            double wait_ms = (double)__atomic_exchange_n(&g_vk_fence_acc_ns, 0, __ATOMIC_RELAXED) / 1e6 / (double)win_frames;
+            double slp_ms = (double)__atomic_exchange_n(&g_bg3_present_sleep_ns, 0, __ATOMIC_RELAXED) / 1e6 / (double)win_frames;
+            unsigned long long y_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_yield_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
+            unsigned long long f_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_futex_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
+            int gpu_pct = vk_read_adreno_gpu_busy();
+            LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% frames=%llu",
+                 fps, avg_ms, p95_ms, max_ms, pres_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)frames);
+            win_start_ns = t_post;
+            pres_acc_ns = 0;
+            win_frames = 0;
+        }
+    }
+    if (frames <= 5) {
         LOGI("vkQueuePresentKHR frame=%llu res=%d", (unsigned long long)frames, (int)r);
     }
     return sysv_ret(c, (uint64_t)(int64_t)r);
@@ -506,8 +756,53 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetBlendConstants, host_fn);
     } else if (strcmp(name, "vkCmdSetFragmentShadingRateKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetFragmentShadingRateKHR, host_fn);
-    } else if (strncmp(name, "vkCreate", 8) == 0 || strncmp(name, "vkAllocate", 10) == 0 ||
-               strcmp(name, "vkQueueSubmit") == 0 || strcmp(name, "vkQueueSubmit2") == 0) {
+    } else TRY_REG_VK_DIR(1, vkEndCommandBuffer)
+    TRY_REG_VK_DIR(1, vkCmdEndRenderPass)
+    TRY_REG_VK_DIR(1, vkCmdEndRendering)
+    TRY_REG_VK_DIR(1, vkCmdEndRenderingKHR)
+    TRY_REG_VK_DIR(2, vkBeginCommandBuffer)
+    TRY_REG_VK_DIR(2, vkResetCommandBuffer)
+    TRY_REG_VK_DIR(2, vkCmdBeginRendering)
+    TRY_REG_VK_DIR(2, vkCmdBeginRenderingKHR)
+    TRY_REG_VK_DIR(2, vkCmdNextSubpass)
+    TRY_REG_VK_DIR(2, vkCmdPipelineBarrier2)
+    TRY_REG_VK_DIR(2, vkCmdPipelineBarrier2KHR)
+    TRY_REG_VK_DIR(2, vkGetFenceStatus)
+    TRY_REG_VK_DIR(3, vkCmdBindPipeline)
+    TRY_REG_VK_DIR(3, vkCmdBeginRenderPass)
+    TRY_REG_VK_DIR(3, vkCmdDispatchIndirect)
+    TRY_REG_VK_DIR(3, vkCmdExecuteCommands)
+    TRY_REG_VK_DIR(3, vkCmdEndQuery)
+    TRY_REG_VK_DIR(3, vkResetFences)
+    TRY_REG_VK_DIR(3, vkCmdSetStencilReference)
+    TRY_REG_VK_DIR(3, vkCmdSetStencilCompareMask)
+    TRY_REG_VK_DIR(3, vkCmdSetStencilWriteMask)
+    TRY_REG_VK_DIR(4, vkCmdBindIndexBuffer)
+    TRY_REG_VK_DIR(4, vkCmdSetViewport)
+    TRY_REG_VK_DIR(4, vkCmdSetScissor)
+    TRY_REG_VK_DIR(4, vkCmdDispatch)
+    TRY_REG_VK_DIR(4, vkCmdBeginQuery)
+    TRY_REG_VK_DIR(4, vkCmdResetQueryPool)
+    TRY_REG_VK_DIR(4, vkCmdWriteTimestamp)
+    TRY_REG_VK_DIR(4, vkQueueSubmit)
+    TRY_REG_VK_DIR(4, vkQueueSubmit2)
+    TRY_REG_VK_DIR(4, vkQueueSubmit2KHR)
+    TRY_REG_VK_DIR(5, vkCmdDraw)
+    TRY_REG_VK_DIR(5, vkCmdDrawIndirect)
+    TRY_REG_VK_DIR(5, vkCmdDrawIndexedIndirect)
+    TRY_REG_VK_DIR(5, vkCmdBindVertexBuffers)
+    TRY_REG_VK_DIR(5, vkCmdCopyBuffer)
+    TRY_REG_VK_DIR(5, vkCmdFillBuffer)
+    TRY_REG_VK_DIR(5, vkCmdUpdateBuffer)
+    TRY_REG_VK_DIR(5, vkUpdateDescriptorSets)
+    TRY_REG_VK_DIR(5, vkWaitForFences)
+    TRY_REG_VK_DIR(6, vkCmdDrawIndexed)
+    TRY_REG_VK_DIR(6, vkCmdPushConstants)
+    TRY_REG_VK_DIR(6, vkCmdCopyBufferToImage)
+    TRY_REG_VK_DIR(6, vkCmdCopyImageToBuffer)
+    TRY_REG_VK_DIR(8, vkCmdBindDescriptorSets)
+    TRY_REG_VK_DIR(10, vkCmdPipelineBarrier)
+    if (strncmp(name, "vkCreate", 8) == 0 || strncmp(name, "vkAllocate", 10) == 0) {
         VkCheckedCtx *cc = (VkCheckedCtx *)calloc(1, sizeof(VkCheckedCtx));
         cc->fn = (VkGenericFn)host_fn;
         snprintf(cc->name, sizeof(cc->name), "%s", name);

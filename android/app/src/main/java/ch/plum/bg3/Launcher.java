@@ -24,9 +24,12 @@ import java.util.Locale;
 public class Launcher extends Activity {
     public static final String PREFS = "bg3_prefs";
     public static final String PREF_RES_MODE = "res_mode"; // 0=720p, 1=900p, 2=1080p
+    public static final String PREF_PERF_PRESET = "perf_preset"; // 0=60fps, 1=balanced, 2=custom
     private static final int REQ_FOLDER = 1001;
     private static final int REQ_ZIP = 1002;
     private static final int REQ_DRIVER = 1003;
+    private static final int REQ_IMPORT_SAVE = 1004;
+    private static final int REQ_EXPORT_SAVE = 1005;
 
     private TextView statusView;
     private TextView helpView;
@@ -34,6 +37,9 @@ public class Launcher extends Activity {
     private Button importFolderBtn;
     private Button importPackBtn;
     private Button clearCacheBtn;
+    private Button presetBtn;
+    private Button importSaveBtn;
+    private Button exportSaveBtn;
     private Button driverBtn;
     private Button importDrvBtn;
     private Button removeDrvBtn;
@@ -235,7 +241,37 @@ public class Launcher extends Activity {
         copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
         drvRow.addView(copyLogBtn);
 
+        LinearLayout perfRow = new LinearLayout(this);
+        perfRow.setOrientation(LinearLayout.HORIZONTAL);
+        perfRow.setGravity(Gravity.CENTER_VERTICAL);
+        perfRow.setPadding(0, 8, 0, 4);
+        root.addView(perfRow);
+
+        presetBtn = makeButton("", "#263B32");
+        presetBtn.setOnClickListener(v -> cyclePerfPreset());
+        perfRow.addView(presetBtn);
+
+        importSaveBtn = makeButton(getString(R.string.btn_import_save), "#2B2936");
+        importSaveBtn.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_IMPORT_SAVE);
+        });
+        perfRow.addView(importSaveBtn);
+
+        exportSaveBtn = makeButton(getString(R.string.btn_export_saves), "#2B2936");
+        exportSaveBtn.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/zip");
+            i.putExtra(Intent.EXTRA_TITLE, "bg3-saves.zip");
+            startActivityForResult(i, REQ_EXPORT_SAVE);
+        });
+        perfRow.addView(exportSaveBtn);
+
         updateDriverControls();
+        updatePresetButton();
 
         helpView = new TextView(this);
         helpView.setTextColor(Color.parseColor("#9A938A"));
@@ -286,6 +322,24 @@ public class Launcher extends Activity {
             removeDrvBtn.setVisibility(has ? View.VISIBLE : View.GONE);
             if (has) removeDrvBtn.setText(getString(R.string.btn_remove_driver, customDrivers.getName()));
         }
+    }
+
+    private void updatePresetButton() {
+        if (presetBtn == null) return;
+        int p = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
+        String label;
+        if (p == SaveManager.PRESET_BALANCED) label = getString(R.string.preset_balanced);
+        else if (p == SaveManager.PRESET_CUSTOM) label = getString(R.string.preset_custom);
+        else label = getString(R.string.preset_perf_60);
+        presetBtn.setText(getString(R.string.btn_perf_preset, label));
+    }
+
+    private void cyclePerfPreset() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int cur = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
+        int next = (cur + 1) % 3;
+        prefs.edit().putInt(PREF_PERF_PRESET, next).apply();
+        updatePresetButton();
     }
 
     private void cycleDriverMode() {
@@ -426,6 +480,22 @@ public class Launcher extends Activity {
                     statusView.setText(r.message);
                 });
             }, "drv-import").start();
+            return;
+        }
+        if (req == REQ_IMPORT_SAVE) {
+            statusView.setText(R.string.save_importing);
+            new Thread(() -> {
+                String msg = SaveManager.importSaveUri(this, uri);
+                runOnUiThread(() -> statusView.setText(msg));
+            }, "save-import").start();
+            return;
+        }
+        if (req == REQ_EXPORT_SAVE) {
+            statusView.setText(R.string.save_exporting);
+            new Thread(() -> {
+                String msg = SaveManager.exportSavesToUri(this, uri);
+                runOnUiThread(() -> statusView.setText(msg));
+            }, "save-export").start();
             return;
         }
         if (req == REQ_FOLDER) {

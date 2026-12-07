@@ -46,4 +46,18 @@
     <string name="drv_err_read">Treiber konnte nicht importiert werden: %1$s</string>
     <string name="btn_copy_log">Protokoll kopieren (100 Zeilen)</string>
     <string name="status_log_copied">Diagnose-Header und letzte 100 Protokollzeilen in die Zwischenablage kopiert.</string>
+    <string name="btn_perf_preset">Profil: %1$s</string>
+    <string name="preset_perf_60">60 FPS Leistung</string>
+    <string name="preset_balanced">Ausgewogen</string>
+    <string name="preset_custom">Eigene (Im Spiel)</string>
+    <string name="btn_import_save">Save importieren (.lsv/.zip)</string>
+    <string name="btn_export_saves">Saves exportieren (.zip)</string>
+    <string name="save_importing">Spielstand wird importiert …</string>
+    <string name="save_exporting">Spielstände werden exportiert …</string>
+    <string name="save_imported">%1$d Spielstand/-stände in das Story-Profil importiert.</string>
+    <string name="save_exported">%1$d Spielstand-Datei(en) als ZIP exportiert.</string>
+    <string name="save_export_empty">Noch keine Spielstände zum Exportieren vorhanden.</string>
+    <string name="save_err_invalid">Ungültige Datei. Wähle eine Baldur\'s-Gate-3-.lsv-Datei oder ein .zip-Archiv.</string>
+    <string name="save_err_none_in_zip">Keine .lsv-Spielstanddatei in diesem ZIP-Archiv gefunden.</string>
+    <string name="save_err_io">Spielstand-Vorgang fehlgeschlagen: %1$s</string>
 </resources>

@@ -7,14 +7,22 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 18; // 262,144 slots (~4 MiB)
-const CACHE_MASK: usize = CACHE_SLOTS - 1;
+pub const CODE_TABLE_SLOTS: usize = 1 << 21; // 2,097,152 slots (~32 MiB) — <10% load factor on BG3
+pub const CODE_TABLE_MASK: usize = CODE_TABLE_SLOTS - 1;
+pub const CODE_TABLE_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const CODE_TABLE_HASH_SHIFT: u32 = 43;
+
+const CACHE_SLOTS: usize = CODE_TABLE_SLOTS;
+const CACHE_MASK: usize = CODE_TABLE_MASK;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
+#[repr(C)]
 struct Slot {
     target: AtomicU64,
     fn_ptr: AtomicPtr<u8>,
 }
+
+const _: () = assert!(core::mem::size_of::<Slot>() == 16);
 
 pub struct CodeTable {
     slots: Box<[Slot]>,
@@ -37,8 +45,13 @@ impl CodeTable {
     }
 
     #[inline(always)]
-    fn hash(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 46) as usize & CACHE_MASK
+    pub fn slots_ptr(&self) -> *const u8 {
+        self.slots.as_ptr() as *const u8
+    }
+
+    #[inline(always)]
+    pub fn hash(target: u64) -> usize {
+        ((target.wrapping_mul(CODE_TABLE_HASH_MUL)) >> CODE_TABLE_HASH_SHIFT) as usize & CACHE_MASK
     }
 
     #[inline(always)]

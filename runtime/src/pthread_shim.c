@@ -288,8 +288,73 @@ static int32_t shim_pthread_getname_np(SeCpu *c) {
     if (buf && len > 0) snprintf(buf, len, "bg3-worker");
     return sysv_ret(c, 0);
 }
+extern uint64_t g_bg3_yield_cnt;
+
+static inline uint64_t bg3_read_ticks(void) {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static uint64_t bg3_ticks_per_50us(void) {
+    static uint64_t cached = 0;
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v != 0) return v;
+#if defined(__aarch64__)
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    v = freq / 20000ULL;
+    if (v == 0) v = 1000ULL;
+#else
+    v = 50000ULL;
+#endif
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
+}
+
+/* Adaptive backoff for guest pthread_yield / sched_yield spin-wait loops.
+ * Eliminates Linux/Android kernel runqueue spinlock contention caused by
+ * BG3's GameThread & WorkerThreadScheduler tight pthread_yield() loops. */
+void bg3_smart_yield(void) {
+    static __thread uint64_t tls_last_tick = 0;
+    static __thread uint32_t tls_streak = 0;
+    __atomic_fetch_add(&g_bg3_yield_cnt, 1, __ATOMIC_RELAXED);
+
+    uint64_t now = bg3_read_ticks();
+    uint64_t thresh = bg3_ticks_per_50us();
+    if (now - tls_last_tick > thresh) {
+        tls_streak = 0;
+    }
+    tls_last_tick = now;
+    uint32_t s = ++tls_streak;
+
+    if (s <= 32) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    } else if (s <= 64) {
+        if ((s & 15u) == 0u) {
+            sched_yield();
+        } else {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+    } else {
+        struct timespec req = { 0, 100000 }; /* 100 us = 0.1 ms */
+        nanosleep(&req, NULL);
+        tls_last_tick = bg3_read_ticks();
+    }
+}
+
 static int32_t shim_pthread_yield(SeCpu *c) {
-    sched_yield();
+    bg3_smart_yield();
     return sysv_ret(c, 0);
 }
 
@@ -473,8 +538,14 @@ static int32_t shim_pthread_spin_destroy(SeCpu *c) { return sysv_ret(c, 0); }
 static int32_t shim_pthread_spin_lock(SeCpu *c) {
     int *s = (int *)(uintptr_t)SYSV_ARG0(c);
     if (!s) return sysv_ret(c, EINVAL);
-    while (__atomic_exchange_n(s, 1, __ATOMIC_ACQUIRE) != 0) {
-        sched_yield();
+    for (int spins = 0; __atomic_exchange_n(s, 1, __ATOMIC_ACQUIRE) != 0; spins++) {
+        if (spins < 64) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        } else {
+            bg3_smart_yield();
+        }
     }
     return sysv_ret(c, 0);
 }

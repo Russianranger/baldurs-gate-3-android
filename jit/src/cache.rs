@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 const CACHE_MAGIC: &[u8; 8] = b"BG3JIT01";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 7;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -41,7 +41,11 @@ impl DiskCache {
             return (None, 0);
         }
         let arch = if cfg!(target_arch = "aarch64") {
-            "aarch64"
+            if crate::lower::aarch64_has_lse() {
+                "aarch64-lse"
+            } else {
+                "aarch64"
+            }
         } else if cfg!(target_arch = "x86_64") {
             "x86_64"
         } else {
@@ -49,8 +53,12 @@ impl DiskCache {
         };
         let path = dir.join(format!("bg3jit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
         // Clean up older cache versions for this binary so storage never accumulates stale caches.
-        let old_v1 = dir.join(format!("bg3jit-v1-{arch}-{pe_sha16}.bin"));
-        let _ = fs::remove_file(&old_v1);
+        for old_v in 1..CACHE_VERSION {
+            for old_a in ["aarch64", "aarch64-lse", "x86_64"] {
+                let old_f = dir.join(format!("bg3jit-v{old_v}-{old_a}-{pe_sha16}.bin"));
+                let _ = fs::remove_file(&old_f);
+            }
+        }
 
         let mut loaded = 0usize;
         let mut valid_len = 0u64;

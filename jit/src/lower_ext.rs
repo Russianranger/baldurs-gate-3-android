@@ -122,7 +122,350 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     /// Lower extended post-prefix instructions.
     /// Returns `Ok(Some(terminated))` if handled, `Ok(None)` if not recognized.
+    /// Vector float compare supporting all 8 x86 SSE CMPPS/CMPPD predicates using only
+    /// the 6 Cranelift AArch64-legal vector FloatCC predicates (EQ/NE/LT/LE/GT/GE).
+    fn emit_vec_fcmp_pred(&mut self, av: Value, bv: Value, pred: u8) -> Value {
+        match pred & 7 {
+            0 => self.b.ins().fcmp(FloatCC::Equal, av, bv),
+            1 => self.b.ins().fcmp(FloatCC::LessThan, av, bv),
+            2 => self.b.ins().fcmp(FloatCC::LessThanOrEqual, av, bv),
+            3 => {
+                // UNORD: either lane is NaN
+                let a_nan = self.b.ins().fcmp(FloatCC::NotEqual, av, av);
+                let b_nan = self.b.ins().fcmp(FloatCC::NotEqual, bv, bv);
+                self.b.ins().bor(a_nan, b_nan)
+            }
+            4 => self.b.ins().fcmp(FloatCC::NotEqual, av, bv),
+            5 => {
+                // NLT: !(a < b) (true if a >= b or NaN)
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, av, bv);
+                self.b.ins().bnot(lt)
+            }
+            6 => {
+                // NLE: !(a <= b) (true if a > b or NaN)
+                let le = self.b.ins().fcmp(FloatCC::LessThanOrEqual, av, bv);
+                self.b.ins().bnot(le)
+            }
+            _ => {
+                // ORD: neither lane is NaN
+                let a_ord = self.b.ins().fcmp(FloatCC::Equal, av, av);
+                let b_ord = self.b.ins().fcmp(FloatCC::Equal, bv, bv);
+                self.b.ins().band(a_ord, b_ord)
+            }
+        }
+    }
+
     pub(crate) fn lower_ext_insn(&mut self, ins: &Instruction) -> Result<Option<bool>, String> {
+        let m = ins.mnemonic();
+        // Fast pure-SSA NEON vector ops (no SeCpu XMM flush/reload needed!)
+        match m {
+            Mnemonic::Minps | Mnemonic::Maxps => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let av = self.read_xmm(d_idx, types::F32X4);
+                let bv = self.load_xmm_v128(ins, 1, types::F32X4);
+                let cc = if m == Mnemonic::Maxps { FloatCC::GreaterThan } else { FloatCC::LessThan };
+                let mask = self.b.ins().fcmp(cc, av, bv);
+                let ai = self.xmm_cast(av, types::I32X4);
+                let bi = self.xmm_cast(bv, types::I32X4);
+                let rv = self.b.ins().bitselect(mask, ai, bi);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Rcpps | Mnemonic::Rsqrtps => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let bv = self.load_xmm_v128(ins, 1, types::F32X4);
+                let one = self.b.ins().f32const(1.0);
+                let one4 = self.b.ins().splat(types::F32X4, one);
+                let denom = if m == Mnemonic::Rsqrtps { self.b.ins().sqrt(bv) } else { bv };
+                let rv = self.b.ins().fdiv(one4, denom);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Cmpps => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let pred = ins.immediate8() & 7;
+                let av = self.read_xmm(d_idx, types::F32X4);
+                let bv = self.load_xmm_v128(ins, 1, types::F32X4);
+                let mask = self.emit_vec_fcmp_pred(av, bv, pred);
+                self.write_xmm(d_idx, mask);
+                return Ok(Some(false));
+            }
+            Mnemonic::Minpd | Mnemonic::Maxpd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let av = self.read_xmm(d_idx, types::F64X2);
+                let bv = self.load_xmm_v128(ins, 1, types::F64X2);
+                let cc = if m == Mnemonic::Maxpd { FloatCC::GreaterThan } else { FloatCC::LessThan };
+                let mask = self.b.ins().fcmp(cc, av, bv);
+                let ai = self.xmm_cast(av, types::I64X2);
+                let bi = self.xmm_cast(bv, types::I64X2);
+                let rv = self.b.ins().bitselect(mask, ai, bi);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Cmppd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let pred = ins.immediate8() & 7;
+                let av = self.read_xmm(d_idx, types::F64X2);
+                let bv = self.load_xmm_v128(ins, 1, types::F64X2);
+                let mask = self.emit_vec_fcmp_pred(av, bv, pred);
+                self.write_xmm(d_idx, mask);
+                return Ok(Some(false));
+            }
+            Mnemonic::Shufpd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let imm = ins.immediate8();
+                let av = self.read_xmm(d_idx, types::I8X16);
+                let bv = self.load_xmm_v128(ins, 1, types::I8X16);
+                let a_off = if (imm & 1) == 0 { 0u8 } else { 8u8 };
+                let b_off = if (imm & 2) == 0 { 16u8 } else { 24u8 };
+                let mut mask = [0u8; 16];
+                for i in 0..8 {
+                    mask[i] = a_off + i as u8;
+                    mask[8 + i] = b_off + i as u8;
+                }
+                let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                let rv = self.b.ins().shuffle(av, bv, shuf_imm);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Movddup => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let lo = if ins.op1_kind() == OpKind::Register {
+                    self.read_xmm_i64(xmm_index(ins.op1_register()).unwrap())
+                } else {
+                    let a = self.effective_addr(ins);
+                    self.mem_load(a, 8)
+                };
+                let rv = self.b.ins().splat(types::I64X2, lo);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Movsldup | Mnemonic::Movshdup => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let sv = self.load_xmm_v128(ins, 1, types::I8X16);
+                let mask: [u8; 16] = if m == Mnemonic::Movsldup {
+                    [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10, 11]
+                } else {
+                    [4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15]
+                };
+                let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                let rv = self.b.ins().shuffle(sv, sv, shuf_imm);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Roundps | Mnemonic::Roundpd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let imm = ins.immediate8();
+                let vty = if m == Mnemonic::Roundps { types::F32X4 } else { types::F64X2 };
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = self.emit_x86_fround(bv, imm);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Blendps | Mnemonic::Blendpd | Mnemonic::Pblendw => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let imm = ins.immediate8();
+                let av = self.read_xmm(d_idx, types::I8X16);
+                let bv = self.load_xmm_v128(ins, 1, types::I8X16);
+                let (lanes, lsz) = match m {
+                    Mnemonic::Blendps => (4usize, 4usize),
+                    Mnemonic::Blendpd => (2usize, 8usize),
+                    _ => (8usize, 2usize),
+                };
+                let mut mask = [0u8; 16];
+                for l in 0..lanes {
+                    let base = if (imm & (1 << l)) != 0 { 16 } else { 0 } + l * lsz;
+                    for b in 0..lsz {
+                        mask[l * lsz + b] = (base + b) as u8;
+                    }
+                }
+                let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                let rv = self.b.ins().shuffle(av, bv, shuf_imm);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Blendvps | Mnemonic::Blendvpd | Mnemonic::Pblendvb => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let (vty, shift) = match m {
+                    Mnemonic::Blendvps => (types::I32X4, 31i64),
+                    Mnemonic::Blendvpd => (types::I64X2, 63i64),
+                    _ => (types::I8X16, 7i64),
+                };
+                let av = self.read_xmm(d_idx, vty);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let mv = self.read_xmm(0, vty); // implicit XMM0
+                let sh = self.b.ins().iconst(types::I64, shift);
+                let smask = self.b.ins().sshr(mv, sh);
+                let rv = self.b.ins().bitselect(smask, bv, av);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Psrldq | Mnemonic::Pslldq => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let shift = (ins.immediate8() as usize).min(16);
+                let av = self.read_xmm(d_idx, types::I8X16);
+                let z64 = self.b.ins().iconst(types::I64, 0);
+                let zv = self.b.ins().splat(types::I64X2, z64);
+                let z8 = self.xmm_cast(zv, types::I8X16);
+                let mut mask = [0u8; 16];
+                for i in 0..16 {
+                    mask[i] = if m == Mnemonic::Psrldq {
+                        if i + shift < 16 { (i + shift) as u8 } else { 16 }
+                    } else if i >= shift {
+                        (i - shift) as u8
+                    } else {
+                        16
+                    };
+                }
+                let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                let rv = self.b.ins().shuffle(av, z8, shuf_imm);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Pshufb => {
+                // Single NEON `AND + TBL` (2 instructions instead of 256 scalar selects!):
+                // If bit 7 of ctrl byte is set, (ctrl & 0x8F) >= 0x80 >= 16 -> swizzle outputs 0!
+                // If bit 7 is 0, (ctrl & 0x8F) == (ctrl & 0x0F) in 0..15 -> selects exact byte!
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let av = self.read_xmm(d_idx, types::I8X16);
+                let ctrl = self.load_xmm_v128(ins, 1, types::I8X16);
+                let m8f = self.b.ins().iconst(types::I8, 0x8F_u8 as i8 as i64);
+                let mask_v = self.b.ins().splat(types::I8X16, m8f);
+                let idx = self.b.ins().band(ctrl, mask_v);
+                let rv = self.b.ins().swizzle(av, idx);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Palignr => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let shift = ins.immediate8() as usize;
+                if shift >= 32 {
+                    let z64 = self.b.ins().iconst(types::I64, 0);
+                    let zv = self.b.ins().splat(types::I64X2, z64);
+                    self.write_xmm(d_idx, zv);
+                } else if shift >= 16 {
+                    let av = self.read_xmm(d_idx, types::I8X16);
+                    let z64 = self.b.ins().iconst(types::I64, 0);
+                    let zv = self.b.ins().splat(types::I64X2, z64);
+                    let z8 = self.xmm_cast(zv, types::I8X16);
+                    let s2 = shift - 16;
+                    let mut mask = [16u8; 16];
+                    for i in 0..16 {
+                        if i + s2 < 16 { mask[i] = (i + s2) as u8; }
+                    }
+                    let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                    let rv = self.b.ins().shuffle(av, z8, shuf_imm);
+                    self.write_xmm(d_idx, rv);
+                } else {
+                    let av = self.read_xmm(d_idx, types::I8X16);
+                    let bv = self.load_xmm_v128(ins, 1, types::I8X16);
+                    let mut mask = [0u8; 16];
+                    for i in 0..16 {
+                        mask[i] = (i + shift) as u8;
+                    }
+                    let shuf_imm = self.b.func.dfg.immediates.push(mask.as_slice().into());
+                    let rv = self.b.ins().shuffle(bv, av, shuf_imm);
+                    self.write_xmm(d_idx, rv);
+                }
+                return Ok(Some(false));
+            }
+            Mnemonic::Pmulld | Mnemonic::Pmullw => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let vty = if m == Mnemonic::Pmulld { types::I32X4 } else { types::I16X8 };
+                let av = self.read_xmm(d_idx, vty);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = self.b.ins().imul(av, bv);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Pminub | Mnemonic::Pmaxub | Mnemonic::Pminsb | Mnemonic::Pmaxsb
+            | Mnemonic::Pminuw | Mnemonic::Pmaxuw | Mnemonic::Pminsw | Mnemonic::Pmaxsw
+            | Mnemonic::Pminud | Mnemonic::Pmaxud | Mnemonic::Pminsd | Mnemonic::Pmaxsd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let vty = match m {
+                    Mnemonic::Pminub | Mnemonic::Pmaxub | Mnemonic::Pminsb | Mnemonic::Pmaxsb => types::I8X16,
+                    Mnemonic::Pminuw | Mnemonic::Pmaxuw | Mnemonic::Pminsw | Mnemonic::Pmaxsw => types::I16X8,
+                    _ => types::I32X4,
+                };
+                let av = self.read_xmm(d_idx, vty);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = match m {
+                    Mnemonic::Pminub | Mnemonic::Pminuw | Mnemonic::Pminud => self.b.ins().umin(av, bv),
+                    Mnemonic::Pmaxub | Mnemonic::Pmaxuw | Mnemonic::Pmaxud => self.b.ins().umax(av, bv),
+                    Mnemonic::Pminsb | Mnemonic::Pminsw | Mnemonic::Pminsd => self.b.ins().smin(av, bv),
+                    _ => self.b.ins().smax(av, bv),
+                };
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Paddsb | Mnemonic::Paddsw | Mnemonic::Paddusb | Mnemonic::Paddusw
+            | Mnemonic::Psubsb | Mnemonic::Psubsw | Mnemonic::Psubusb | Mnemonic::Psubusw => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let vty = match m {
+                    Mnemonic::Paddsb | Mnemonic::Paddusb | Mnemonic::Psubsb | Mnemonic::Psubusb => types::I8X16,
+                    _ => types::I16X8,
+                };
+                let av = self.read_xmm(d_idx, vty);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = match m {
+                    Mnemonic::Paddsb | Mnemonic::Paddsw => self.b.ins().sadd_sat(av, bv),
+                    Mnemonic::Paddusb | Mnemonic::Paddusw => self.b.ins().uadd_sat(av, bv),
+                    Mnemonic::Psubsb | Mnemonic::Psubsw => self.b.ins().ssub_sat(av, bv),
+                    _ => self.b.ins().usub_sat(av, bv),
+                };
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Pabsb | Mnemonic::Pabsw | Mnemonic::Pabsd => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let vty = match m {
+                    Mnemonic::Pabsb => types::I8X16,
+                    Mnemonic::Pabsw => types::I16X8,
+                    _ => types::I32X4,
+                };
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = self.b.ins().iabs(bv);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            Mnemonic::Pcmpeqq | Mnemonic::Pcmpgtq => {
+                let d_idx = xmm_index(ins.op0_register()).unwrap();
+                let av = self.read_xmm(d_idx, types::I64X2);
+                let bv = self.load_xmm_v128(ins, 1, types::I64X2);
+                let cc = if m == Mnemonic::Pcmpeqq { IntCC::Equal } else { IntCC::SignedGreaterThan };
+                let rv = self.b.ins().icmp(cc, av, bv);
+                self.write_xmm(d_idx, rv);
+                return Ok(Some(false));
+            }
+            _ => {}
+        }
+
+        // For remaining extended instructions that read/write SeCpu.xmm directly in memory,
+        // synchronize SSA XMM registers cleanly around the instruction.
+        let mut touches_xmm = matches!(
+            m,
+            Mnemonic::Fxsave | Mnemonic::Xsave | Mnemonic::Fxrstor | Mnemonic::Xrstor
+        );
+        if !touches_xmm {
+            for op in 0..ins.op_count() {
+                if ins.op_kind(op) == OpKind::Register && xmm_index(ins.op_register(op)).is_some() {
+                    touches_xmm = true;
+                    break;
+                }
+            }
+        }
+        if touches_xmm && self.identity_mem {
+            self.flush_xmms_to_cpu();
+            let res = self.lower_ext_insn_inner(ins);
+            if matches!(res, Ok(Some(false))) {
+                self.load_xmms_from_cpu();
+            }
+            return res;
+        }
+        self.lower_ext_insn_inner(ins)
+    }
+
+    fn lower_ext_insn_inner(&mut self, ins: &Instruction) -> Result<Option<bool>, String> {
         let m = ins.mnemonic();
         let pc = ins.ip();
         let next_pc = ins.next_ip();
@@ -451,19 +794,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             // ----------------------------------------------------------------
-            // Packed/Scalar FP: MINPS/MAXPS/MINPD/MAXPD/RCP/RSQRT/CMP/SHUFPD/HADD/DP/ROUND/BLEND
+            // Packed/Scalar FP: MINPD/MAXPD/RCPSS/CMPPD/SHUFPD/HADD/DP/ROUND/BLEND
+            // (MINPS/MAXPS/RCPPS/RSQRTPS/CMPPS handled in SSA fast-path above)
             // ----------------------------------------------------------------
-            Mnemonic::Minps | Mnemonic::Maxps => {
-                let is_max = m == Mnemonic::Maxps;
-                let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let a = self.load_xmm_f32x4(ins, 0);
-                let b = self.load_xmm_f32x4(ins, 1);
-                for i in 0..4 {
-                    let r = self.emit_x86_fminmax(a[i], b[i], is_max);
-                    self.b.ins().store(mf, r, self.cpu, d_off + (i as i32) * 4);
-                }
-                return Ok(Some(false));
-            }
             Mnemonic::Minpd | Mnemonic::Maxpd => {
                 let is_max = m == Mnemonic::Maxpd;
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
@@ -490,28 +823,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let denom = if m == Mnemonic::Rsqrtss { self.b.ins().sqrt(v) } else { v };
                 let res = self.b.ins().fdiv(one, denom);
                 self.b.ins().store(mf, res, self.cpu, d_off);
-                return Ok(Some(false));
-            }
-            Mnemonic::Rcpps | Mnemonic::Rsqrtps => {
-                let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let b = self.load_xmm_f32x4(ins, 1);
-                let one = self.b.ins().f32const(1.0);
-                for i in 0..4 {
-                    let denom = if m == Mnemonic::Rsqrtps { self.b.ins().sqrt(b[i]) } else { b[i] };
-                    let res = self.b.ins().fdiv(one, denom);
-                    self.b.ins().store(mf, res, self.cpu, d_off + (i as i32) * 4);
-                }
-                return Ok(Some(false));
-            }
-            Mnemonic::Cmpps => {
-                let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let pred = ins.immediate8();
-                let a = self.load_xmm_f32x4(ins, 0);
-                let b = self.load_xmm_f32x4(ins, 1);
-                for i in 0..4 {
-                    let mask = self.emit_x86_fcmp_mask(a[i], b[i], pred, types::I32);
-                    self.b.ins().store(mf, mask, self.cpu, d_off + (i as i32) * 4);
-                }
                 return Ok(Some(false));
             }
             Mnemonic::Cmppd => {
