@@ -21,6 +21,7 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     }
 
     static native void nativeStart(String gameDir, String userDir, int maxW, int maxH, Surface surface);
+    static native void nativeSetEnv(String key, String value);
     static native void nativeSurfaceChanged(Surface surface, int w, int h);
     static native void nativeSurfaceDestroyed();
     static native void nativeStop();
@@ -42,6 +43,20 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         hideSystemUi();
 
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
+        CustomDriverManager drvMgr = new CustomDriverManager(this, prefs);
+        String drvMode = drvMgr.getMode();
+        nativeSetEnv("BG3_VK_DRIVER", drvMode);
+        nativeSetEnv("BG3_CACHE_DIR", getCacheDir().getAbsolutePath());
+        nativeSetEnv("BG3_USER_DIR", Launcher.userDir(this).getAbsolutePath());
+        if ("custom".equals(drvMode) && drvMgr.hasInstalled()) {
+            nativeSetEnv("BG3_VK_DRIVER_DIR", drvMgr.getDir());
+            nativeSetEnv("BG3_VK_DRIVER_LIB", drvMgr.getLib());
+            nativeSetEnv("BG3_VK_DRIVER_NAME", drvMgr.getName());
+        } else {
+            nativeSetEnv("BG3_VK_DRIVER_DIR", "");
+            nativeSetEnv("BG3_VK_DRIVER_LIB", "");
+            nativeSetEnv("BG3_VK_DRIVER_NAME", "");
+        }
         int mode = prefs.getInt(Launcher.PREF_RES_MODE, 0);
         if (mode == 2) { maxW = 1920; maxH = 1080; }
         else if (mode == 1) { maxW = 1600; maxH = 900; }

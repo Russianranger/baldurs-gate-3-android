@@ -37,6 +37,13 @@ static int g_surf_h = 720;
 static pthread_mutex_t g_win_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_game_running = 0;
 static char g_crash_log_path[640] = "";
+static char g_runtime_log_path[640] = "";
+
+static void append_runtime_log(const char *line) {
+    if (!g_runtime_log_path[0] || !line) return;
+    FILE *f = fopen(g_runtime_log_path, "a");
+    if (f) { fprintf(f, "%s\n", line); fclose(f); }
+}
 
 void *bg3_android_get_window(void) {
     pthread_mutex_lock(&g_win_lock);
@@ -245,6 +252,16 @@ static void *bg3_engine_thread(void *opaque) {
     snprintf(cache_dir, sizeof(cache_dir), "%s/jit_cache", lp->user_dir);
     snprintf(exe_arg, sizeof(exe_arg), "%s/bg3", bin_dir);
     snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s/last_crash.log", lp->user_dir);
+    snprintf(g_runtime_log_path, sizeof(g_runtime_log_path), "%s/runtime.log", lp->user_dir);
+    setenv("BG3_USER_DIR", lp->user_dir, 1);
+    {
+        FILE *rf = fopen(g_runtime_log_path, "w");
+        if (rf) {
+            fprintf(rf, "[bg3] Starting Clean-Room Lazy JIT: game=%s user=%s res_cap=%dx%d\n",
+                    lp->game_dir, lp->user_dir, g_bg3_max_width, g_bg3_max_height);
+            fclose(rf);
+        }
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -268,6 +285,11 @@ static void *bg3_engine_thread(void *opaque) {
     char *argv[] = { exe_arg, "--no-crash-reporter", NULL };
     int rc = bg3_elf_run_main(lp->game_dir, lp->user_dir, 2, argv);
     LOGI("bg3_elf_run_main finished with rc=%d", rc);
+    {
+        char done_line[96];
+        snprintf(done_line, sizeof(done_line), "[bg3] exited rc=%d audio_underruns=%u", rc, bg3_android_audio_underruns());
+        append_runtime_log(done_line);
+    }
     bg3_android_audio_shutdown();
     free(lp);
     g_game_running = 0;
@@ -350,6 +372,19 @@ JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeSurfaceDestroyed(JNIEn
 JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeStop(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     g_bg3_should_quit = 1;
+}
+
+JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeSetEnv(JNIEnv *env, jclass cls, jstring k, jstring v) {
+    (void)cls;
+    if (!k) return;
+    const char *ks = (*env)->GetStringUTFChars(env, k, NULL);
+    const char *vs = v ? (*env)->GetStringUTFChars(env, v, NULL) : "";
+    if (ks && *ks) {
+        setenv(ks, vs ? vs : "", 1);
+        LOGI("env %s=%s", ks, vs ? vs : "");
+    }
+    if (ks) (*env)->ReleaseStringUTFChars(env, k, ks);
+    if (v && vs) (*env)->ReleaseStringUTFChars(env, v, vs);
 }
 
 /* Push SDL2 Controller Button event (SDL_CONTROLLERBUTTONDOWN=0x651, UP=0x652). */

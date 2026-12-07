@@ -557,14 +557,25 @@ static int32_t shim_vkGetDeviceProcAddr(SeCpu *c) {
 static uint64_t g_va_gipa = 0;
 static uint64_t g_va_gdpa = 0;
 
+#ifdef __ANDROID__
+extern void *bg3_vk_open_driver(void **outGipa, void **outGdpa);
+#endif
+
 void *bg3_vk_dlopen(void) {
     if (!g_vk_lib) {
 #ifdef __ANDROID__
-        g_vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        void *gipa = NULL, *gdpa = NULL;
+        g_vk_lib = bg3_vk_open_driver(&gipa, &gdpa);
+        g_vk_gipa = (PFN_vkGetInstanceProcAddr)gipa;
+        g_vk_gdpa = (PFN_vkGetDeviceProcAddr)gdpa;
+        if (g_vk_lib) {
+            LOGI("Loaded host Vulkan library=%p gipa=%p gdpa=%p", g_vk_lib, (void *)g_vk_gipa, (void *)g_vk_gdpa);
+        } else {
+            LOGE("bg3_vk_open_driver failed");
+        }
 #else
         g_vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!g_vk_lib) g_vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-#endif
         if (g_vk_lib) {
             g_vk_gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_vk_lib, "vkGetInstanceProcAddr");
             g_vk_gdpa = (PFN_vkGetDeviceProcAddr)dlsym(g_vk_lib, "vkGetDeviceProcAddr");
@@ -572,6 +583,7 @@ void *bg3_vk_dlopen(void) {
         } else {
             LOGE("dlopen(libvulkan) failed: %s", dlerror());
         }
+#endif
     }
     return g_vk_lib ? (void *)0x564B0001ULL : NULL;
 }

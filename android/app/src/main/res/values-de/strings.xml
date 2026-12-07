@@ -27,4 +27,23 @@
     <string name="imp_failed">Import fehlgeschlagen: %1$s</string>
     <string name="imp_pack_no_exe">Das Archiv enthält kein bin/bg3.</string>
     <string name="imp_pack_done">Datenpaket entpackt: %1$.2f GB.</string>
+    <string name="btn_vulkan_driver">Vulkan-Treiber: %1$s</string>
+    <string name="drv_mode_auto">Auto</string>
+    <string name="drv_mode_turnip">Turnip</string>
+    <string name="drv_mode_system">System</string>
+    <string name="drv_mode_custom">Benutzerdefiniert (%1$s)</string>
+    <string name="drv_mode_custom_none">Benutzerdefiniert (keiner)</string>
+    <string name="btn_import_driver">Treiber importieren (.zip/.so)</string>
+    <string name="btn_remove_driver">Entfernen (%1$s)</string>
+    <string name="drv_importing">Benutzerdefinierter Vulkan-Treiber wird importiert …</string>
+    <string name="drv_imported">Benutzerdefinierter Vulkan-Treiber importiert: %1$s</string>
+    <string name="drv_removed">Benutzerdefinierter Vulkan-Treiber entfernt (zurück auf Auto).</string>
+    <string name="drv_err_invalid">Ungültige Datei. Wähle eine Adrenotools-.zip oder eine arm64-v8a-.so-Treiberdatei.</string>
+    <string name="drv_err_too_large">Treiberdatei ist zu groß (maximal 64 MB).</string>
+    <string name="drv_err_no_so">Keine .so-Treiberbibliothek in dieser ZIP-Datei gefunden.</string>
+    <string name="drv_err_missing_lib">Die in meta.json angegebene Bibliothek %1$s wurde im ZIP nicht gefunden.</string>
+    <string name="drv_err_not_arm64">Die Treiberdatei ist keine gültige 64-Bit-ARM64-ELF-Bibliothek (arm64-v8a).</string>
+    <string name="drv_err_read">Treiber konnte nicht importiert werden: %1$s</string>
+    <string name="btn_copy_log">Protokoll kopieren (100 Zeilen)</string>
+    <string name="status_log_copied">Diagnose-Header und letzte 100 Protokollzeilen in die Zwischenablage kopiert.</string>
 </resources>

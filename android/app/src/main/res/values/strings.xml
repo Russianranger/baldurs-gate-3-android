@@ -27,4 +27,23 @@
     <string name="imp_failed">Import failed: %1$s</string>
     <string name="imp_pack_no_exe">The archive does not contain bin/bg3.</string>
     <string name="imp_pack_done">Data pack extracted: %1$.2f GB.</string>
+    <string name="btn_vulkan_driver">Vulkan Driver: %1$s</string>
+    <string name="drv_mode_auto">Auto</string>
+    <string name="drv_mode_turnip">Turnip</string>
+    <string name="drv_mode_system">System</string>
+    <string name="drv_mode_custom">Custom (%1$s)</string>
+    <string name="drv_mode_custom_none">Custom (none)</string>
+    <string name="btn_import_driver">Import Driver (.zip/.so)</string>
+    <string name="btn_remove_driver">Remove (%1$s)</string>
+    <string name="drv_importing">Importing custom Vulkan driver …</string>
+    <string name="drv_imported">Custom Vulkan driver imported: %1$s</string>
+    <string name="drv_removed">Custom Vulkan driver removed (reset to Auto).</string>
+    <string name="drv_err_invalid">Unsupported file. Pick an Adrenotools .zip or an arm64-v8a .so driver.</string>
+    <string name="drv_err_too_large">Driver file is too large (max 64 MB).</string>
+    <string name="drv_err_no_so">No .so driver library found inside this ZIP file.</string>
+    <string name="drv_err_missing_lib">Driver library %1$s listed in meta.json was not found in the ZIP.</string>
+    <string name="drv_err_not_arm64">Driver library is not a valid 64-bit ARM64 (arm64-v8a) ELF binary.</string>
+    <string name="drv_err_read">Could not import driver: %1$s</string>
+    <string name="btn_copy_log">Copy Log (100 Lines)</string>
+    <string name="status_log_copied">Diagnostic header and last 100 log lines copied to clipboard.</string>
 </resources>

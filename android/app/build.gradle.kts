@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.bg3"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildFeatures { buildConfig = true }
@@ -22,6 +22,7 @@ android {
             storePassword = System.getenv("BG3_KEYSTORE_PASSWORD")
             keyAlias = System.getenv("BG3_KEY_ALIAS")
             keyPassword = System.getenv("BG3_KEY_PASSWORD")
+            enableV4Signing = false
         }
     }
     buildTypes {

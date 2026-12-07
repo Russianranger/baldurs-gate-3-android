@@ -17,3 +17,4 @@ Data/
 *.keystore
 *.jks
 *.apk
+third_party/
