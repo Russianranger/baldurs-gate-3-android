@@ -317,18 +317,41 @@ pub fn aarch64_has_lse() -> bool {
     }
 }
 
+/// Compute whether a function should use ARM64 LDAR/STLR TSO for ordinary loads/stores
+/// (compact synchronization primitives / lock-free helpers).
+#[allow(dead_code)]
+pub(crate) fn function_needs_arm_tso(decoded: &DecodedFunction) -> bool {
+    if arm_tso_disabled() {
+        return false;
+    }
+    if strict_arm_tso_enabled() {
+        return true;
+    }
+    let insn_count = decoded.instructions.len();
+    for ins in decoded.instructions.values() {
+        let m = ins.mnemonic();
+        if ins.has_lock_prefix() || matches!(m, Mnemonic::Cmpxchg | Mnemonic::Xadd | Mnemonic::Cmpxchg16b) {
+            if (matches!(m, Mnemonic::Cmpxchg | Mnemonic::Cmpxchg16b) && insn_count <= 160)
+                || insn_count <= 96
+            {
+                return true;
+            }
+        } else if m == Mnemonic::Pause {
+            return true;
+        } else if m == Mnemonic::Xchg && (ins.op0_kind() == OpKind::Memory || ins.op1_kind() == OpKind::Memory) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Exact CFG backwards liveness pass for arithmetic RFLAGS (`CF|PF|AF|ZF|SF|OF`).
-/// In cold-prefix verification mode (`identity_mem == false`), every CALL, RET, TAIL,
-/// helper-flushing op, indirect jump, and `stop_pc` forces `ALL_ARITH_FLAGS` live so the
-/// cold-prefix snapshot remains 100% bit-exact.
-/// In NT mode (`identity_mem == true`), Win64 ABI marks arithmetic flags volatile across
-/// `CALL` and `RET`, eliminating dead flag computations in function epilogues (`add rsp, N; ret`)
-/// and before calls (`sub rsp, N; call`) while keeping `TAIL`/indirect/barriers conservative.
-fn compute_live_flags(
+/// Returns `(per_insn_live_after, per_block_live_in)`.
+pub(crate) fn compute_live_flags_detailed(
     decoded: &DecodedFunction,
     stop_pc: u64,
     identity_mem: bool,
-) -> HashMap<u64, u32> {
+) -> (HashMap<u64, u32>, HashMap<u64, u32>) {
     let mut starts: Vec<u64> = decoded.block_starts.iter().copied()
         .filter(|s| decoded.instructions.contains_key(s))
         .collect();
@@ -342,21 +365,37 @@ fn compute_live_flags(
         if stop_pc != 0 && pc == stop_pc {
             return true;
         }
-        if ins.has_lock_prefix() || ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() {
+        if !identity_mem
+            && (ins.has_lock_prefix() || ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix())
+        {
             return true;
+        }
+        if identity_mem && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) {
+            // REP MOVS*/STOS* neither read nor write arithmetic flags; SCAS*/CMPS* do.
+            if !matches!(
+                ins.mnemonic(),
+                Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq
+                | Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+            ) {
+                return true;
+            }
         }
         match ins.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => return !identity_mem,
-            FlowControl::Return => return !identity_mem,
-            FlowControl::IndirectBranch | FlowControl::Exception | FlowControl::Interrupt
-            | FlowControl::XbeginXabortXend => return true,
+            FlowControl::Return | FlowControl::IndirectBranch => return !identity_mem,
+            FlowControl::Exception | FlowControl::Interrupt
+            | FlowControl::XbeginXabortXend => {
+                if identity_mem && matches!(ins.mnemonic(), Mnemonic::Ud2 | Mnemonic::Int3) {
+                    return false;
+                }
+                return true;
+            }
             _ => {}
         }
         matches!(
             ins.mnemonic(),
             Mnemonic::Pushfq | Mnemonic::Pushfd | Mnemonic::Lahf | Mnemonic::Cpuid
-            | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Syscall | Mnemonic::Sysenter
-            | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int
+            | Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int
             | Mnemonic::Fcmovb | Mnemonic::Fcmovnb | Mnemonic::Fcmove | Mnemonic::Fcmovne
             | Mnemonic::Fcmovbe | Mnemonic::Fcmovnbe | Mnemonic::Fcmovu | Mnemonic::Fcmovnu
         )
@@ -395,27 +434,35 @@ fn compute_live_flags(
                     if blk_map.contains_key(&t) {
                         succ[0] = Some(t);
                         exits_conservatively = false;
+                    } else {
+                        exits_conservatively = !identity_mem;
                     }
                     break;
                 }
                 FlowControl::ConditionalBranch => {
                     let t = ins.near_branch_target();
                     let f = ins.next_ip();
-                    if blk_map.contains_key(&t) && blk_map.contains_key(&f) {
+                    if blk_map.contains_key(&t) {
                         succ[0] = Some(t);
-                        succ[1] = Some(f);
-                        exits_conservatively = false;
                     }
+                    if blk_map.contains_key(&f) {
+                        succ[1] = Some(f);
+                    }
+                    exits_conservatively = !(blk_map.contains_key(&t) && blk_map.contains_key(&f)) && !identity_mem;
                     break;
                 }
-                FlowControl::Return => {
+                FlowControl::Return | FlowControl::IndirectBranch => {
                     exits_conservatively = !identity_mem;
                     break;
                 }
                 FlowControl::Interrupt if ins.mnemonic() == Mnemonic::Int3 => {
                     pc = ins.next_ip();
                 }
-                FlowControl::IndirectBranch | FlowControl::Exception
+                FlowControl::Exception if identity_mem && ins.mnemonic() == Mnemonic::Ud2 => {
+                    exits_conservatively = false;
+                    break;
+                }
+                FlowControl::Exception
                 | FlowControl::Interrupt | FlowControl::XbeginXabortXend => {
                     exits_conservatively = true;
                     break;
@@ -474,9 +521,11 @@ fn compute_live_flags(
         }
     }
 
-    // Per-instruction live-after mask.
+    // Per-instruction live-after mask + per-block live-in mask.
     let mut result = HashMap::with_capacity(decoded.instructions.len());
+    let mut blk_live_in = HashMap::with_capacity(starts.len());
     for (i, blk) in blks.iter().enumerate() {
+        blk_live_in.insert(starts[i], live_in[i]);
         let mut live = live_out[i];
         for &ipc in blk.pcs.iter().rev() {
             let ins = &decoded.instructions[&ipc];
@@ -493,16 +542,49 @@ fn compute_live_flags(
             }
         }
     }
-    result
+    (result, blk_live_in)
+}
+
+fn compute_live_flags(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+) -> HashMap<u64, u32> {
+    compute_live_flags_detailed(decoded, stop_pc, identity_mem).0
 }
 
 /// Relocatable compiled native machine code for a single guest function.
 /// Every external helper call is recorded as an exact 8-byte `Reloc::Abs8` slot
 /// so cached bytes on disk can be reloaded across ASLR restarts in O(relocs).
+/// `direct_branches` records ARM64 Dynarec `(byte_off, target_va, is_tail)` sites
+/// eligible for direct PC-relative `BL`/`B` call chaining before pages are sealed `RX`.
 #[derive(Clone, Debug)]
 pub struct CompiledCode {
     pub bytes: Vec<u8>,
     pub relocs: Vec<(u32, u16)>,
+    pub direct_branches: Vec<(u32, u64, bool)>,
+}
+
+/// Patch a single ARM64 `BL`/`B` direct call-chaining site in `code` while writable.
+#[inline]
+pub fn patch_arm64_direct_branch(
+    code: &mut [u8],
+    patch_off: usize,
+    patch_host_addr: usize,
+    target_host_addr: usize,
+    is_tail: bool,
+) -> bool {
+    if patch_off + 4 > code.len() {
+        return false;
+    }
+    let delta = (target_host_addr as isize).wrapping_sub(patch_host_addr as isize);
+    if (delta & 3) != 0 || !(-134_217_728..=134_217_724).contains(&delta) {
+        return false;
+    }
+    let imm26 = ((delta >> 2) as u32) & 0x03FF_FFFF;
+    let op = if is_tail { 0x1400_0000u32 } else { 0x9400_0000u32 };
+    code[patch_off..patch_off + 4].copy_from_slice(&(op | imm26).to_le_bytes());
+    true
 }
 
 /// Patch all 8-byte helper slots in `bytes` with current-process helper addresses.
@@ -738,7 +820,7 @@ pub(crate) fn mf_xmm() -> MachMemFlags {
 }
 
 /// Map an iced-x86 GPR to `(reg_index 0..16, width_bytes 1|2|4|8, is_high_byte)`.
-fn gpr_info(reg: Register) -> Option<(usize, u32, bool)> {
+pub(crate) fn gpr_info(reg: Register) -> Option<(usize, u32, bool)> {
     use Register::*;
     Some(match reg {
         RAX => (0, 8, false), EAX => (0, 4, false), AX => (0, 2, false), AL => (0, 1, false), AH => (0, 1, true),
@@ -1524,11 +1606,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let depth = self.b.ins().load(types::I32, mf_trusted(), self.cpu, 456);
                 let k_eq = self.b.ins().icmp(IntCC::Equal, slot_k, target);
                 let fn_nz = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
-                let eh_bit = self.b.ins().band_imm(slot_fn, 1);
-                let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
+                // Direct C-ABI call only when tags == TAG_C_ABI (2) (not Dynarec 0, not EH 1/3)!
+                let tag_bits = self.b.ins().band_imm(slot_fn, crate::arena::TAG_MASK as i64);
+                let is_c_abi = self.b.ins().icmp_imm(IntCC::Equal, tag_bits, crate::arena::TAG_C_ABI as i64);
                 let depth_ok = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, depth, 32);
                 let c1 = self.b.ins().band(k_eq, fn_nz);
-                let c2 = self.b.ins().band(no_eh, depth_ok);
+                let c2 = self.b.ins().band(is_c_abi, depth_ok);
                 let is_fast = self.b.ins().band(c1, c2);
 
                 let fast_blk = self.b.create_block();
@@ -1538,7 +1621,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.switch_to_block(fast_blk);
                 let next_depth = self.b.ins().iadd_imm(depth, 1);
                 self.b.ins().store(mf_trusted(), next_depth, self.cpu, 456);
-                let call = self.b.ins().call_indirect(self.sig_cpu_i32, slot_fn, &[self.cpu]);
+                let clean_fn = self.b.ins().band_imm(slot_fn, !(crate::arena::TAG_MASK as i64));
+                let call = self.b.ins().call_indirect(self.sig_cpu_i32, clean_fn, &[self.cpu]);
                 let rc = self.b.inst_results(call)[0];
                 self.b.ins().store(mf_trusted(), depth, self.cpu, 456);
                 self.emit_return(rc);
@@ -1599,10 +1683,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let slot_fn = self.b.ins().load(types::I64, mf_trusted(), slot_addr, 8);
             let k_eq = self.b.ins().icmp(IntCC::Equal, slot_k, target);
             let fn_nz = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
-            let eh_bit = self.b.ins().band_imm(slot_fn, 1);
-            let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
+            // Direct C-ABI call only when tags == TAG_C_ABI (2) (Dynarec 0 / EH 1/3 go via slow_blk -> invoke_jit)!
+            let tag_bits = self.b.ins().band_imm(slot_fn, crate::arena::TAG_MASK as i64);
+            let is_c_abi = self.b.ins().icmp_imm(IntCC::Equal, tag_bits, crate::arena::TAG_C_ABI as i64);
             let c1 = self.b.ins().band(k_eq, fn_nz);
-            let is_fast = self.b.ins().band(c1, no_eh);
+            let is_fast = self.b.ins().band(c1, is_c_abi);
 
             let fast_blk = self.b.create_block();
             let slow_blk = self.b.create_block();
@@ -1621,7 +1706,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.b.ins().store(MachMemFlags::new(), res_v, nrsp, 0);
             self.b.def_var(self.regs[4], nrsp);
             self.flush_state_for_call_or_ret();
-            let call = self.b.ins().call_indirect(self.sig_cpu_i32, slot_fn, &[self.cpu]);
+            let clean_fn = self.b.ins().band_imm(slot_fn, !(crate::arena::TAG_MASK as i64));
+            let call = self.b.ins().call_indirect(self.sig_cpu_i32, clean_fn, &[self.cpu]);
             let rc = self.b.inst_results(call)[0];
             let rip_after = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 128);
             let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
@@ -4078,5 +4164,5 @@ pub fn compile_function_for_isa(
         .map(|(off, uref)| (off, ctx.func.params.user_named_funcs()[uref].index as u16))
         .collect();
 
-    Ok(CompiledCode { bytes, relocs })
+    Ok(CompiledCode { bytes, relocs, direct_branches: Vec::new() })
 }

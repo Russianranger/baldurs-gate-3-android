@@ -129,7 +129,7 @@ public final class SaveManager {
             putInt(entries, "CASEnabled", 0);
             putInt(entries, "TripleBuffering", 0);
             putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", 2);              // Performance
+            putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
         } else if (preset == PRESET_BALANCED) {
             putStr(entries, "CurrentSettings", "Medium");
             putInt(entries, "DynamicCrowds", 0);

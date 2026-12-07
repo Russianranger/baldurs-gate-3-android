@@ -237,11 +237,17 @@ static int load_one_elf(const char *path, const char *soname, uint64_t pref_base
          (unsigned long long)out->entry, nsyms, out->tls_filesz, out->tls_memsz,
          out->init_array_sz / 8);
 
+    static int g_main_got_fixed = 0;
     if (is_main) {
-        w64_jit_init(base, (const uint8_t *)(uintptr_t)base, span, got_fixed ? cache_dir : "");
+        g_main_got_fixed = got_fixed;
+        /* Defer disk cache load until after relocate_image + bg3_sync_trampolines_to_jit
+         * so Pass 2 can also direct-BL-patch ELF PLT calls to fast_sysv_wrapper stubs! */
+        (void)cache_dir;
+        w64_jit_init(base, (const uint8_t *)(uintptr_t)base, span, "");
     } else {
         w64_jit_add_image(base, (const uint8_t *)(uintptr_t)base, span);
     }
+    (void)g_main_got_fixed;
     return 0;
 }
 
@@ -412,6 +418,9 @@ int bg3_elf_load_all(const char *bin_dir, const char *cache_dir) {
         relocate_image(&g_images[i]);
     }
     bg3_sync_trampolines_to_jit();
+    if (cache_dir && cache_dir[0] && g_images[0].base == 0x140000000ULL) {
+        w64_jit_open_cache(cache_dir);
+    }
     return 0;
 }
 
@@ -475,6 +484,7 @@ int bg3_elf_run_main(const char *game_dir, const char *user_dir, int argc, char 
         LOGE("Failed to allocate main thread state");
         return -1;
     }
+    bg3_pin_render_thread();
 
     /* Run shared library initializers (libBink2x64.so, libOsiris.so).
      * Note: bg3's own DT_INIT and .init_array are run once by __libc_csu_init inside __libc_start_main! */

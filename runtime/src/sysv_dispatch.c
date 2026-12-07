@@ -179,6 +179,7 @@ void bg3_thread_destroy_state(Bg3ThreadState *ts) {
 typedef struct TrampEntry {
     char name[160];
     Bg3HostHandler fn;
+    const void *fast_sysv_fn;
     int32_t (*fn_ctx)(SeCpu *, void *);
     void *ctx;
     int warned;
@@ -206,10 +207,15 @@ static uint64_t tramp_va_for_idx(uint32_t idx) {
 }
 
 uint64_t bg3_register_trampoline(const char *name, Bg3HostHandler fn) {
+    return bg3_register_fast_trampoline(name, fn, NULL);
+}
+
+uint64_t bg3_register_fast_trampoline(const char *name, Bg3HostHandler fn, const void *fast_sysv_fn) {
     pthread_mutex_lock(&g_tramp_lock);
     for (uint32_t i = 0; i < g_tramp_count; i++) {
         if (strcmp(g_tramps[i].name, name) == 0) {
             g_tramps[i].fn = fn;
+            g_tramps[i].fast_sysv_fn = fast_sysv_fn;
             g_tramps[i].fn_ctx = NULL;
             g_tramps[i].ctx = NULL;
             uint64_t va = tramp_va_for_idx(i);
@@ -225,6 +231,7 @@ uint64_t bg3_register_trampoline(const char *name, Bg3HostHandler fn) {
     uint32_t idx = g_tramp_count++;
     snprintf(g_tramps[idx].name, sizeof(g_tramps[idx].name), "%s", name);
     g_tramps[idx].fn = fn;
+    g_tramps[idx].fast_sysv_fn = fast_sysv_fn;
     g_tramps[idx].fn_ctx = NULL;
     g_tramps[idx].ctx = NULL;
     g_tramps[idx].warned = 0;
@@ -300,14 +307,18 @@ uint64_t bg3_lookup_or_register_import(const char *sym_name) {
 void bg3_sync_trampolines_to_jit(void) {
     pthread_mutex_lock(&g_tramp_lock);
     uint32_t count = 0;
+    uint32_t fast_count = 0;
     for (uint32_t i = 0; i < g_tramp_count; i++) {
-        if (g_tramps[i].fn != NULL) {
+        if (g_tramps[i].fast_sysv_fn != NULL) {
+            w64_jit_register_fast_sysv(tramp_va_for_idx(i), g_tramps[i].fast_sysv_fn);
+            fast_count++;
+        } else if (g_tramps[i].fn != NULL) {
             w64_jit_register_direct(tramp_va_for_idx(i), (const void *)g_tramps[i].fn);
             count++;
         }
     }
     pthread_mutex_unlock(&g_tramp_lock);
-    LOGI("Registered %u direct host shims into JIT CodeTable", count);
+    LOGI("Registered %u fast-sysv + %u direct host shims into JIT CodeTable", fast_count, count);
 }
 
 const char *bg3_tramp_name(uint64_t target) {

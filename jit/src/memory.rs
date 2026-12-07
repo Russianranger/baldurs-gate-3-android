@@ -454,15 +454,37 @@ pub unsafe extern "C" fn se_jit_lock_cmpxchg16b(c: *mut SeCpu, addr: u64, identi
 pub static EH_CALL_HOOK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 #[inline(always)]
-pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, has_eh: bool) -> i32 {
-    if has_eh {
-        let h = EH_CALL_HOOK.load(Ordering::Acquire);
-        if !h.is_null() {
-            let eh_fn: extern "C" fn(*mut SeCpu, u64, SeNtFn64) -> i32 = core::mem::transmute(h);
-            return eh_fn(c, target, func);
+pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, tags: usize) -> i32 {
+    match tags & crate::arena::TAG_MASK {
+        0 => {
+            if let Some(enter) = crate::arm64_dynarec::dynarec_enter_fn() {
+                return enter(c, func as *const u8);
+            }
+            func(c)
         }
+        crate::arena::TAG_EH => {
+            let h = EH_CALL_HOOK.load(Ordering::Acquire);
+            if !h.is_null() {
+                let eh_fn: extern "C" fn(*mut SeCpu, u64, SeNtFn64) -> i32 = core::mem::transmute(h);
+                return eh_fn(c, target, func);
+            }
+            func(c)
+        }
+        crate::arena::TAG_FAST_SYSV => {
+            type FastSysVFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+            let f: FastSysVFn = core::mem::transmute(func);
+            let cpu = &mut *c;
+            let a6 = core::ptr::read_unaligned((cpu.r[4].wrapping_add(8)) as *const u64);
+            let a7 = core::ptr::read_unaligned((cpu.r[4].wrapping_add(16)) as *const u64);
+            let ret = f(cpu.r[7], cpu.r[6], cpu.r[2], cpu.r[1], cpu.r[8], cpu.r[9], a6, a7);
+            cpu.r[0] = ret;
+            let ra = core::ptr::read_unaligned(cpu.r[4] as *const u64);
+            cpu.r[4] = cpu.r[4].wrapping_add(8);
+            cpu.rip = ra;
+            SE_OK
+        }
+        _ => func(c),
     }
-    func(c)
 }
 
 /// Dispatch one NT target directly (without touching the caller's stack frame).
@@ -470,9 +492,12 @@ pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, has_eh: boo
 /// and native DXVK COM vtables go through `c->dispatch(c, target)`.
 #[inline]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_push: u64) -> i32 {
+    if let Some((func, tags)) = crate::nt_table_hit_global(target) {
+        return invoke_jit(c, target, func, tags);
+    }
     if crate::is_guest_code_va(target) {
-        if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
-            return invoke_jit(c, target, func, has_eh);
+        if let Some((func, tags)) = crate::nt_fast_lookup_global(target) {
+            return invoke_jit(c, target, func, tags);
         }
     }
     let Some(disp) = (*c).dispatch else {
@@ -481,6 +506,31 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
         return SE_TARGET;
     };
     disp(c, target)
+}
+
+/// Cold CodeTable-miss / EH-call helper for Direct AArch64 Dynarec callers.
+/// Unlike `se_jit_call_nt_guest`, the Dynarec caller has ALREADY pushed `resume` onto `[RSP]`.
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn se_jit_dynarec_miss(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
+    let cpu = &mut *c;
+    if cpu.error != SE_OK {
+        return cpu.error;
+    }
+    if cpu.call_depth >= cpu.call_limit {
+        cpu.error = SE_STEPS;
+        return SE_STEPS;
+    }
+    cpu.call_depth += 1;
+    let mut rc = nt_dispatch_one(c, target, resume, cpu.r[4]);
+    while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
+        let next = cpu.rip;
+        rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
+    }
+    cpu.call_depth -= 1;
+    // Return SE_OK even if cpu.rip != resume (non-local unwind / longjmp): caller's
+    // `after_call_lbl` checks `x16 != resume` -> `finish_lbl` -> `SE_TAIL_PENDING` -> unwind!
+    rc
 }
 
 #[cold]
@@ -534,8 +584,8 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
     cpu.call_depth += 1;
-    let rc = if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
-        invoke_jit(c, target, func, has_eh)
+    let rc = if let Some((func, tags)) = crate::nt_fast_lookup_global(target) {
+        invoke_jit(c, target, func, tags)
     } else {
         nt_dispatch_one(c, target, resume, new_rsp)
     };

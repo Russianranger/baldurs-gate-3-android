@@ -1705,12 +1705,59 @@ static int32_t shim_longjmp(SeCpu *c) {
     return sysv_ret(c, (uint64_t)(int64_t)val);
 }
 
+static uint64_t fast_errno_location(void) {
+    Bg3ThreadState *ts = bg3_current_thread();
+    static int fallback_errno = 0;
+    return (uint64_t)(uintptr_t)(ts ? &ts->guest_errno : &fallback_errno);
+}
+static uint64_t fast_sched_yield(void) {
+    bg3_smart_yield();
+    return 0;
+}
+static uint64_t fast_clock_gettime(uint64_t clkid, uint64_t tp) {
+    static __thread uint64_t tls_cg_last_ns = 0;
+    static __thread uint32_t tls_cg_streak = 0;
+    struct timespec *ts = (struct timespec *)(uintptr_t)tp;
+    int r = clock_gettime((clockid_t)clkid, ts);
+    if (__builtin_expect(r < 0, 0)) {
+        sync_errno();
+        return (uint64_t)(int64_t)r;
+    }
+    /* Detect busy-wait clock_gettime() spin-polling loops (e.g. BG3 WT/High/WT_0 polling
+     * CLOCK_MONOTONIC millions of times/sec at 100% core load). Only triggers after 128+
+     * consecutive calls spaced < 2 us apart — zero overhead on normal frame/AI timing! */
+    if (__builtin_expect(
+            ts != NULL && (clkid == CLOCK_MONOTONIC || clkid == CLOCK_MONOTONIC_RAW), 1)) {
+        uint64_t ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+        if (ns - tls_cg_last_ns < 2000ULL) {
+            uint32_t s = ++tls_cg_streak;
+            if (__builtin_expect(s >= 128u, 0)) {
+                struct timespec req = { 0, 50000 }; /* 50 us cool WFI micro-nap */
+                nanosleep(&req, NULL);
+                clock_gettime((clockid_t)clkid, ts);
+                ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+                tls_cg_streak = 64u;
+            }
+        } else {
+            tls_cg_streak = 0;
+        }
+        tls_cg_last_ns = ns;
+    }
+    return 0;
+}
+static uint64_t fast_aligned_alloc(uint64_t align, uint64_t sz) {
+    void *p = NULL;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (posix_memalign(&p, (size_t)align, (size_t)sz) != 0) p = NULL;
+    return (uint64_t)(uintptr_t)p;
+}
+
 void bg3_register_libc_shims(void) {
     init_glibc_ctype_tables();
 
     /* CRT / TLS / DL */
     bg3_register_trampoline("__libc_start_main", shim___libc_start_main);
-    bg3_register_trampoline("__errno_location", shim___errno_location);
+    bg3_register_fast_trampoline("__errno_location", shim___errno_location, (const void *)fast_errno_location);
     bg3_register_trampoline("__tls_get_addr", shim___tls_get_addr);
     bg3_register_trampoline("__cxa_atexit", shim___cxa_atexit);
     bg3_register_trampoline("__cxa_finalize", shim___cxa_finalize);
@@ -1745,42 +1792,42 @@ void bg3_register_libc_shims(void) {
     bg3_register_trampoline("__isoc99_sscanf", shim_sscanf);
     bg3_register_trampoline("vsscanf", shim_vsscanf);
 
-    /* Memory */
-    bg3_register_trampoline("malloc", shim_malloc);
-    bg3_register_trampoline("calloc", shim_calloc);
-    bg3_register_trampoline("realloc", shim_realloc);
-    bg3_register_trampoline("free", shim_free);
-    bg3_register_trampoline("posix_memalign", shim_posix_memalign);
-    bg3_register_trampoline("aligned_alloc", shim_aligned_alloc);
-    bg3_register_trampoline("memalign", shim_memalign);
-    bg3_register_trampoline("malloc_usable_size", shim_malloc_usable_size);
+    /* Memory (zero-SeCpu fast-sysv for hot allocators!) */
+    bg3_register_fast_trampoline("malloc", shim_malloc, (const void *)malloc);
+    bg3_register_fast_trampoline("calloc", shim_calloc, (const void *)calloc);
+    bg3_register_fast_trampoline("realloc", shim_realloc, (const void *)realloc);
+    bg3_register_fast_trampoline("free", shim_free, (const void *)free);
+    bg3_register_fast_trampoline("posix_memalign", shim_posix_memalign, (const void *)posix_memalign);
+    bg3_register_fast_trampoline("aligned_alloc", shim_aligned_alloc, (const void *)fast_aligned_alloc);
+    bg3_register_fast_trampoline("memalign", shim_memalign, (const void *)fast_aligned_alloc);
+    bg3_register_fast_trampoline("malloc_usable_size", shim_malloc_usable_size, (const void *)malloc_usable_size);
     bg3_register_trampoline("mmap64", shim_mmap64);
     bg3_register_trampoline("mmap", shim_mmap64);
     bg3_register_trampoline("munmap", shim_munmap);
     bg3_register_trampoline("mprotect", shim_mprotect);
     bg3_register_trampoline("madvise", shim_madvise);
 
-    /* Strings & Conversion */
-    bg3_register_trampoline("memcpy", shim_memcpy);
-    bg3_register_trampoline("memmove", shim_memmove);
-    bg3_register_trampoline("memset", shim_memset);
-    bg3_register_trampoline("memcmp", shim_memcmp);
-    bg3_register_trampoline("bcmp", shim_memcmp);
-    bg3_register_trampoline("memchr", shim_memchr);
-    bg3_register_trampoline("strlen", shim_strlen);
-    bg3_register_trampoline("strnlen", shim_strnlen);
-    bg3_register_trampoline("strcmp", shim_strcmp);
-    bg3_register_trampoline("strncmp", shim_strncmp);
-    bg3_register_trampoline("strcasecmp", shim_strcasecmp);
-    bg3_register_trampoline("strncasecmp", shim_strncasecmp);
-    bg3_register_trampoline("strcpy", shim_strcpy);
-    bg3_register_trampoline("strncpy", shim_strncpy);
-    bg3_register_trampoline("stpcpy", shim_stpcpy);
-    bg3_register_trampoline("strcat", shim_strcat);
-    bg3_register_trampoline("strncat", shim_strncat);
-    bg3_register_trampoline("strchr", shim_strchr);
-    bg3_register_trampoline("strrchr", shim_strrchr);
-    bg3_register_trampoline("strstr", shim_strstr);
+    /* Strings & Conversion (zero-SeCpu fast-sysv directly to Bionic NEON!) */
+    bg3_register_fast_trampoline("memcpy", shim_memcpy, (const void *)memcpy);
+    bg3_register_fast_trampoline("memmove", shim_memmove, (const void *)memmove);
+    bg3_register_fast_trampoline("memset", shim_memset, (const void *)memset);
+    bg3_register_fast_trampoline("memcmp", shim_memcmp, (const void *)memcmp);
+    bg3_register_fast_trampoline("bcmp", shim_memcmp, (const void *)memcmp);
+    bg3_register_fast_trampoline("memchr", shim_memchr, (const void *)memchr);
+    bg3_register_fast_trampoline("strlen", shim_strlen, (const void *)strlen);
+    bg3_register_fast_trampoline("strnlen", shim_strnlen, (const void *)strnlen);
+    bg3_register_fast_trampoline("strcmp", shim_strcmp, (const void *)strcmp);
+    bg3_register_fast_trampoline("strncmp", shim_strncmp, (const void *)strncmp);
+    bg3_register_fast_trampoline("strcasecmp", shim_strcasecmp, (const void *)strcasecmp);
+    bg3_register_fast_trampoline("strncasecmp", shim_strncasecmp, (const void *)strncasecmp);
+    bg3_register_fast_trampoline("strcpy", shim_strcpy, (const void *)strcpy);
+    bg3_register_fast_trampoline("strncpy", shim_strncpy, (const void *)strncpy);
+    bg3_register_fast_trampoline("stpcpy", shim_stpcpy, (const void *)stpcpy);
+    bg3_register_fast_trampoline("strcat", shim_strcat, (const void *)strcat);
+    bg3_register_fast_trampoline("strncat", shim_strncat, (const void *)strncat);
+    bg3_register_fast_trampoline("strchr", shim_strchr, (const void *)strchr);
+    bg3_register_fast_trampoline("strrchr", shim_strrchr, (const void *)strrchr);
+    bg3_register_fast_trampoline("strstr", shim_strstr, (const void *)strstr);
     bg3_register_trampoline("strpbrk", shim_strpbrk);
     bg3_register_trampoline("strspn", shim_strspn);
     bg3_register_trampoline("strcspn", shim_strcspn);
@@ -1887,7 +1934,7 @@ void bg3_register_libc_shims(void) {
     bg3_register_trampoline("getrusage", shim_getrusage);
     bg3_register_trampoline("getpriority", shim_getpriority);
     bg3_register_trampoline("setpriority", shim_setpriority);
-    bg3_register_trampoline("sched_yield", shim_sched_yield);
+    bg3_register_fast_trampoline("sched_yield", shim_sched_yield, (const void *)fast_sched_yield);
     bg3_register_trampoline("sched_get_priority_max", shim_sched_get_priority_max);
     bg3_register_trampoline("sched_get_priority_min", shim_sched_get_priority_min);
     bg3_register_trampoline("sched_getscheduler", shim_sched_getscheduler);
@@ -1900,10 +1947,10 @@ void bg3_register_libc_shims(void) {
     bg3_register_trampoline("getpwuid_r", shim_getpwuid_r);
     bg3_register_trampoline("getpwnam", shim_getpwuid);
 
-    bg3_register_trampoline("clock_gettime", shim_clock_gettime);
-    bg3_register_trampoline("gettimeofday", shim_gettimeofday);
-    bg3_register_trampoline("time", shim_time);
-    bg3_register_trampoline("clock", shim_clock);
+    bg3_register_fast_trampoline("clock_gettime", shim_clock_gettime, (const void *)fast_clock_gettime);
+    bg3_register_fast_trampoline("gettimeofday", shim_gettimeofday, (const void *)gettimeofday);
+    bg3_register_fast_trampoline("time", shim_time, (const void *)time);
+    bg3_register_fast_trampoline("clock", shim_clock, (const void *)clock);
     bg3_register_trampoline("nanosleep", shim_nanosleep);
     bg3_register_trampoline("usleep", shim_usleep);
     bg3_register_trampoline("sleep", shim_sleep);
@@ -2019,30 +2066,45 @@ void bg3_register_libc_shims(void) {
     bg3_register_trampoline("recvmsg", shim_recvmsg);
     bg3_register_trampoline("sendmsg", shim_sendmsg);
 
-    /* Math */
-    bg3_register_trampoline("sin", shim_sin);     bg3_register_trampoline("sinf", shim_sinf);
-    bg3_register_trampoline("cos", shim_cos);     bg3_register_trampoline("cosf", shim_cosf);
-    bg3_register_trampoline("tan", shim_tan);     bg3_register_trampoline("tanf", shim_tanf);
-    bg3_register_trampoline("asin", shim_asin);   bg3_register_trampoline("asinf", shim_asinf);
-    bg3_register_trampoline("acos", shim_acos);   bg3_register_trampoline("acosf", shim_acosf);
-    bg3_register_trampoline("atanf", shim_atanf);
-    bg3_register_trampoline("atan2", shim_atan2); bg3_register_trampoline("atan2f", shim_atan2f);
-    bg3_register_trampoline("exp", shim_exp);     bg3_register_trampoline("expf", shim_expf);
-    bg3_register_trampoline("exp2", shim_exp2);   bg3_register_trampoline("exp2f", shim_exp2f);
-    bg3_register_trampoline("log", shim_log);     bg3_register_trampoline("logf", shim_logf);
-    bg3_register_trampoline("log2", shim_log2);   bg3_register_trampoline("log2f", shim_log2f);
-    bg3_register_trampoline("log10", shim_log10); bg3_register_trampoline("log10f", shim_log10f);
-    bg3_register_trampoline("pow", shim_pow);     bg3_register_trampoline("powf", shim_powf);
-    bg3_register_trampoline("sqrt", shim_sqrt);   bg3_register_trampoline("sqrtf", shim_sqrtf);
-    bg3_register_trampoline("ceil", shim_ceil);   bg3_register_trampoline("ceilf", shim_ceilf);
-    bg3_register_trampoline("floorf", shim_floorf);
-    bg3_register_trampoline("fmod", shim_fmod);   bg3_register_trampoline("fmodf", shim_fmodf);
-    bg3_register_trampoline("cbrtf", shim_cbrtf);
-    bg3_register_trampoline("lround", shim_lround);
-    bg3_register_trampoline("lroundf", shim_lroundf);
-    bg3_register_trampoline("ilogb", shim_ilogb);
-    bg3_register_trampoline("frexp", shim_frexp);
-    bg3_register_trampoline("ldexp", shim_ldexp);
+    /* Math (zero-SeCpu fast-sysv: SysV xmm0..xmm7 == AAPCS64 v0..v7, return in v0/x0!) */
+    bg3_register_fast_trampoline("sin", shim_sin, (const void *)sin);
+    bg3_register_fast_trampoline("sinf", shim_sinf, (const void *)sinf);
+    bg3_register_fast_trampoline("cos", shim_cos, (const void *)cos);
+    bg3_register_fast_trampoline("cosf", shim_cosf, (const void *)cosf);
+    bg3_register_fast_trampoline("tan", shim_tan, (const void *)tan);
+    bg3_register_fast_trampoline("tanf", shim_tanf, (const void *)tanf);
+    bg3_register_fast_trampoline("asin", shim_asin, (const void *)asin);
+    bg3_register_fast_trampoline("asinf", shim_asinf, (const void *)asinf);
+    bg3_register_fast_trampoline("acos", shim_acos, (const void *)acos);
+    bg3_register_fast_trampoline("acosf", shim_acosf, (const void *)acosf);
+    bg3_register_fast_trampoline("atanf", shim_atanf, (const void *)atanf);
+    bg3_register_fast_trampoline("atan2", shim_atan2, (const void *)atan2);
+    bg3_register_fast_trampoline("atan2f", shim_atan2f, (const void *)atan2f);
+    bg3_register_fast_trampoline("exp", shim_exp, (const void *)exp);
+    bg3_register_fast_trampoline("expf", shim_expf, (const void *)expf);
+    bg3_register_fast_trampoline("exp2", shim_exp2, (const void *)exp2);
+    bg3_register_fast_trampoline("exp2f", shim_exp2f, (const void *)exp2f);
+    bg3_register_fast_trampoline("log", shim_log, (const void *)log);
+    bg3_register_fast_trampoline("logf", shim_logf, (const void *)logf);
+    bg3_register_fast_trampoline("log2", shim_log2, (const void *)log2);
+    bg3_register_fast_trampoline("log2f", shim_log2f, (const void *)log2f);
+    bg3_register_fast_trampoline("log10", shim_log10, (const void *)log10);
+    bg3_register_fast_trampoline("log10f", shim_log10f, (const void *)log10f);
+    bg3_register_fast_trampoline("pow", shim_pow, (const void *)pow);
+    bg3_register_fast_trampoline("powf", shim_powf, (const void *)powf);
+    bg3_register_fast_trampoline("sqrt", shim_sqrt, (const void *)sqrt);
+    bg3_register_fast_trampoline("sqrtf", shim_sqrtf, (const void *)sqrtf);
+    bg3_register_fast_trampoline("ceil", shim_ceil, (const void *)ceil);
+    bg3_register_fast_trampoline("ceilf", shim_ceilf, (const void *)ceilf);
+    bg3_register_fast_trampoline("floorf", shim_floorf, (const void *)floorf);
+    bg3_register_fast_trampoline("fmod", shim_fmod, (const void *)fmod);
+    bg3_register_fast_trampoline("fmodf", shim_fmodf, (const void *)fmodf);
+    bg3_register_fast_trampoline("cbrtf", shim_cbrtf, (const void *)cbrtf);
+    bg3_register_fast_trampoline("lround", shim_lround, (const void *)lround);
+    bg3_register_fast_trampoline("lroundf", shim_lroundf, (const void *)lroundf);
+    bg3_register_fast_trampoline("ilogb", shim_ilogb, (const void *)ilogb);
+    bg3_register_fast_trampoline("frexp", shim_frexp, (const void *)frexp);
+    bg3_register_fast_trampoline("ldexp", shim_ldexp, (const void *)ldexp);
 
     /* setjmp / longjmp */
     bg3_register_trampoline("_setjmp", shim__setjmp);

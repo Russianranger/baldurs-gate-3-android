@@ -154,9 +154,11 @@ static inline int32_t sysv_ret_void(SeCpu *c) {
 /* JIT C ABI (from libbg3jit.a). */
 int32_t w64_jit_init(uint64_t image_base, const uint8_t *image_bytes, size_t image_size, const char *cache_dir);
 int32_t w64_jit_add_image(uint64_t image_base, const uint8_t *image_bytes, size_t image_size);
+int32_t w64_jit_open_cache(const char *cache_dir);
 int32_t w64_jit_call(SeCpu *c, uint64_t target);
 int32_t w64_jit_call_raw(SeCpu *c, uint64_t target);
 void w64_jit_register_direct(uint64_t target, const void *host_fn);
+void w64_jit_register_fast_sysv(uint64_t target, const void *native_fn);
 void w64_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
 void bg3_sync_trampolines_to_jit(void);
 uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
@@ -186,6 +188,7 @@ void bg3_thread_destroy_state(Bg3ThreadState *ts);
 
 /* Host trampoline registry. */
 uint64_t bg3_register_trampoline(const char *name, Bg3HostHandler fn);
+uint64_t bg3_register_fast_trampoline(const char *name, Bg3HostHandler fn, const void *fast_sysv_fn);
 uint64_t bg3_register_trampoline_ctx(const char *name, int32_t (*fn)(SeCpu *, void *), void *ctx);
 uint64_t bg3_lookup_or_register_import(const char *sym_name);
 uint64_t bg3_find_registered_import(const char *sym_name);
@@ -242,6 +245,7 @@ extern volatile int g_bg3_should_quit;
 /* Subsystem registration (called once before ELF relocation). */
 void bg3_register_libc_shims(void);
 void bg3_register_pthread_shims(void);
+void bg3_pin_render_thread(void);
 void bg3_register_sdl2_shims(void);
 void bg3_register_vk_shims(void);
 void bg3_register_alsa_shims(void);

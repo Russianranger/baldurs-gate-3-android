@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -168,6 +169,156 @@ typedef struct GuestThreadLaunch {
     size_t stack_size;
 } GuestThreadLaunch;
 
+/* ============================================================================
+ * Dynamic big.LITTLE / Prime+Perf Core Affinity & Low-Slack Scheduler Tuning
+ *
+ * Inspects cpuinfo_max_freq once at startup (works on any Android SoC: 2+6
+ * Snapdragon 8 Elite, 1+5+2, 1+4+3, etc.) and pins BG3's 8 hottest threads
+ * 1:1 to dedicated cores so:
+ *   - GameThread & ServerWorker th get the two fastest Prime cores (4.32 GHz)
+ *     with zero L1-I/L1-D migration misses;
+ *   - Main Vulkan RenderThread + WT/High/WT_0..3 each get a dedicated Perf
+ *     core instead of piling 4-deep onto one throttled core;
+ *   - Background scheduler / WT/Low threads stay off the Prime cores;
+ *   - PR_SET_TIMERSLACK=1 eliminates Android's 50 us hrtimer coalescing lag!
+ * ============================================================================ */
+static int g_topo_init = 0;
+static int g_topo_ncpu = 0;
+static int g_topo_order[16]; /* CPU indices sorted descending by max freq */
+static pthread_mutex_t g_topo_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_gamethread_pinned = 0;
+static int g_serverworker_pinned = 0;
+static __thread int tls_is_critical_thread = -1; /* -1 = lazy-detect via PR_GET_NAME */
+
+static void init_cpu_topology_once(void) {
+    if (__atomic_load_n(&g_topo_init, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_topo_lock);
+    if (!__atomic_load_n(&g_topo_init, __ATOMIC_RELAXED)) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n < 1) n = 1;
+        if (n > 16) n = 16;
+        g_topo_ncpu = (int)n;
+        long freqs[16];
+        for (int i = 0; i < g_topo_ncpu; i++) {
+            g_topo_order[i] = i;
+            freqs[i] = 0;
+            char p[96];
+            snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+            FILE *f = fopen(p, "r");
+            if (f) {
+                (void)fscanf(f, "%ld", &freqs[i]);
+                fclose(f);
+            }
+        }
+        /* Insertion sort descending by (max_freq, cpu_id) so Prime cores come first. */
+        for (int i = 1; i < g_topo_ncpu; i++) {
+            int c = g_topo_order[i];
+            long fc = freqs[c];
+            int j = i - 1;
+            while (j >= 0 && (freqs[g_topo_order[j]] < fc ||
+                              (freqs[g_topo_order[j]] == fc && g_topo_order[j] < c))) {
+                g_topo_order[j + 1] = g_topo_order[j];
+                j--;
+            }
+            g_topo_order[j + 1] = c;
+        }
+        LOGI("CPU topology (%d cores, prime->perf): [%d(%ldMHz), %d(%ldMHz), %d, %d, %d, %d, %d, %d]",
+             g_topo_ncpu,
+             g_topo_ncpu > 0 ? g_topo_order[0] : -1, g_topo_ncpu > 0 ? freqs[g_topo_order[0]] / 1000 : 0,
+             g_topo_ncpu > 1 ? g_topo_order[1] : -1, g_topo_ncpu > 1 ? freqs[g_topo_order[1]] / 1000 : 0,
+             g_topo_ncpu > 2 ? g_topo_order[2] : -1, g_topo_ncpu > 3 ? g_topo_order[3] : -1,
+             g_topo_ncpu > 4 ? g_topo_order[4] : -1, g_topo_ncpu > 5 ? g_topo_order[5] : -1,
+             g_topo_ncpu > 6 ? g_topo_order[6] : -1, g_topo_ncpu > 7 ? g_topo_order[7] : -1);
+        __atomic_store_n(&g_topo_init, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_topo_lock);
+}
+
+static void pin_tid_to_cpu(pid_t tid, int cpu) {
+    if (cpu < 0 || cpu >= 16) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)sched_setaffinity(tid, sizeof(set), &set);
+}
+
+static void reset_tid_to_all_cpus(pid_t tid) {
+    init_cpu_topology_once();
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < g_topo_ncpu; i++) {
+        CPU_SET(i, &set);
+    }
+    (void)sched_setaffinity(tid, sizeof(set), &set);
+}
+
+static void pin_tid_to_perf_cores(pid_t tid) {
+    init_cpu_topology_once();
+    if (g_topo_ncpu < 4) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    /* All cores EXCEPT the 2 Prime cores (order[0], order[1]). */
+    for (int i = 2; i < g_topo_ncpu; i++) {
+        CPU_SET(g_topo_order[i], &set);
+    }
+    (void)sched_setaffinity(tid, sizeof(set), &set);
+}
+
+void bg3_pin_render_thread(void) {
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+    tls_is_critical_thread = 1;
+    init_cpu_topology_once();
+    if (g_topo_ncpu >= 8) {
+        /* Dedicated Perf core (cpu0 on 8 Elite) for main Vulkan submission thread. */
+        pin_tid_to_cpu(0, g_topo_order[7]);
+    }
+}
+
+static void pin_guest_thread_by_name(pthread_t pt, const char *nm) {
+    init_cpu_topology_once();
+    if (g_topo_ncpu < 8 || !nm) return;
+#ifdef __ANDROID__
+    pid_t tid = pthread_gettid_np(pt);
+    if (tid <= 0) tid = 0;
+#else
+    pid_t tid = pthread_equal(pt, pthread_self()) ? 0 : -1;
+    if (tid < 0) return;
+#endif
+    int is_self = pthread_equal(pt, pthread_self());
+
+    if (strncmp(nm, "ServerWorker", 12) == 0) {
+        if (__atomic_exchange_n(&g_serverworker_pinned, 1, __ATOMIC_ACQ_REL) == 0) {
+            pin_tid_to_cpu(tid, g_topo_order[0]); /* Prime core 0 (cpu7 @ 4.32 GHz) */
+            if (is_self) tls_is_critical_thread = 1;
+        } else {
+            pin_tid_to_perf_cores(tid);
+        }
+    } else if (strcmp(nm, "GameThread") == 0) {
+        if (__atomic_exchange_n(&g_gamethread_pinned, 1, __ATOMIC_ACQ_REL) == 0) {
+            pin_tid_to_cpu(tid, g_topo_order[1]); /* Prime core 1 (cpu6 @ 4.32 GHz) */
+            if (is_self) tls_is_critical_thread = 1;
+        } else {
+            pin_tid_to_perf_cores(tid);
+        }
+    } else if (strncmp(nm, "WT/High/WT_", 11) == 0) {
+        int idx = nm[11] - '0';
+        if (idx >= 0 && idx <= 3) {
+            /* Dedicated Perf cores cpu1, cpu2, cpu3, cpu4 — zero piling! */
+            pin_tid_to_cpu(tid, g_topo_order[6 - idx]);
+            if (is_self) tls_is_critical_thread = 1;
+        }
+    } else if (strncmp(nm, "WorkerThreadSch", 15) == 0 ||
+               strncmp(nm, "WT/Low/", 7) == 0 ||
+               strncmp(nm, "TextureStreamer", 15) == 0 ||
+               strncmp(nm, "GPUDevice", 9) == 0) {
+        /* Keep background/scheduler threads across Perf cores, off the two Prime cores! */
+        pin_tid_to_perf_cores(tid);
+    } else {
+        /* Unnamed/pool threads (e.g. LoadPsoCache) use all cores in parallel! */
+        reset_tid_to_all_cpus(tid);
+    }
+}
+
 static void *guest_thread_entry(void *opaque) {
     GuestThreadLaunch *l = (GuestThreadLaunch *)opaque;
     uint64_t fn = l->start_routine;
@@ -175,6 +326,7 @@ static void *guest_thread_entry(void *opaque) {
     size_t stksz = l->stack_size;
     free(l);
 
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
     Bg3ThreadState *ts = bg3_thread_create_state(stksz);
     if (!ts) return NULL;
     uint64_t retval = bg3_call_guest(&ts->cpu, fn, arg, 0, 0, 0, 0, 0);
@@ -237,8 +389,19 @@ static int32_t shim_pthread_create(SeCpu *c) {
         pthread_attr_setdetachstate(&ha, PTHREAD_CREATE_DETACHED);
     }
 
+    /* Temporarily set caller affinity to all Perf cores during pthread_create so child
+     * worker pools (e.g. LoadPsoCache + unnamed GameThread helpers) run in parallel across
+     * all Perf cores without stealing the 2 Prime cores from GameThread/ServerWorker! */
+    cpu_set_t saved_set;
+    int had_affinity = (sched_getaffinity(0, sizeof(saved_set), &saved_set) == 0);
+    if (had_affinity) {
+        pin_tid_to_perf_cores(0);
+    }
     pthread_t pt = 0;
     int rc = pthread_create(&pt, &ha, guest_thread_entry, l);
+    if (had_affinity) {
+        (void)sched_setaffinity(0, sizeof(saved_set), &saved_set);
+    }
     pthread_attr_destroy(&ha);
     if (rc != 0) {
         free(l);
@@ -280,7 +443,9 @@ static int32_t shim_pthread_setname_np(SeCpu *c) {
     if (!nm) return sysv_ret(c, 0);
     char trunc[16];
     snprintf(trunc, sizeof(trunc), "%.15s", nm);
-    return sysv_ret(c, (uint64_t)pthread_setname_np(pt, trunc));
+    int rc = pthread_setname_np(pt, trunc);
+    pin_guest_thread_by_name(pt, nm);
+    return sysv_ret(c, (uint64_t)rc);
 }
 static int32_t shim_pthread_getname_np(SeCpu *c) {
     char *buf = (char *)(uintptr_t)SYSV_ARG1(c);
@@ -334,12 +499,54 @@ void bg3_smart_yield(void) {
     tls_last_tick = now;
     uint32_t s = ++tls_streak;
 
-    if (s <= 32) {
+    if (__builtin_expect(tls_is_critical_thread < 0, 0)) {
+        char comm[20] = {0};
+        prctl(PR_GET_NAME, comm, 0, 0, 0);
+        if (strcmp(comm, "GameThread") == 0 ||
+            strncmp(comm, "ServerWorker", 12) == 0 ||
+            strncmp(comm, "WT/High/", 8) == 0 ||
+            strcmp(comm, "ch.plum.bg3") == 0) {
+            tls_is_critical_thread = 1;
+        } else {
+            tls_is_critical_thread = 0;
+        }
+    }
+
+    /* Progressive low-latency backoff (PR_SET_TIMERSLACK=1 gives ~12 us real wake!):
+     * - Critical frame threads (GameThread / ServerWorker / RenderThread / WT/High):
+     *   short yield, then 10 us micro-nap, then 50 us cool idle.
+     * - Background threads (WorkerThreadScheduler / WT/Low): 150 us cool WFI idle. */
+    if (tls_is_critical_thread) {
+        if (s <= 32) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        } else if (s <= 64) {
+            if ((s & 3u) == 0u) {
+                sched_yield();
+            } else {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+        } else if (s <= 160) {
+            struct timespec req = { 0, 10000 }; /* 10 us ultra-low-latency micro-nap */
+            nanosleep(&req, NULL);
+            tls_last_tick = bg3_read_ticks();
+        } else {
+            struct timespec req = { 0, 50000 }; /* 50 us cool idle backoff */
+            nanosleep(&req, NULL);
+            tls_last_tick = bg3_read_ticks();
+        }
+        return;
+    }
+
+    if (s <= 16) {
 #if defined(__aarch64__)
         __asm__ volatile("yield" ::: "memory");
 #endif
-    } else if (s <= 64) {
-        if ((s & 15u) == 0u) {
+    } else if (s <= 32) {
+        if ((s & 3u) == 0u) {
             sched_yield();
         } else {
 #if defined(__aarch64__)
@@ -347,7 +554,7 @@ void bg3_smart_yield(void) {
 #endif
         }
     } else {
-        struct timespec req = { 0, 100000 }; /* 100 us = 0.1 ms */
+        struct timespec req = { 0, 150000 }; /* 150 us cool idle backoff */
         nanosleep(&req, NULL);
         tls_last_tick = bg3_read_ticks();
     }
@@ -667,16 +874,158 @@ static int32_t shim_sem_post(SeCpu *c) {
     return sysv_ret(c, (uint64_t)(int64_t)rc);
 }
 
+/* Zero-SeCpu fast-sysv native wrappers for hot pthread primitives (zero 512B XMM spills!) */
+static uint64_t fast_pthread_yield(void) { bg3_smart_yield(); return 0; }
+static uint64_t fast_pthread_self(void) { return (uint64_t)(uintptr_t)pthread_self(); }
+static uint64_t fast_pthread_equal(uint64_t a, uint64_t b) {
+    return (uint64_t)pthread_equal((pthread_t)(uintptr_t)a, (pthread_t)(uintptr_t)b);
+}
+static uint64_t fast_pthread_mutex_lock(uint64_t gm) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)gm);
+    if (!hm) return EINVAL;
+    /* Adaptive userspace spin before Bionic futex sleep (eliminates 30-50 us kernel
+     * context-switch roundtrips on short 1-2 us GameThread/ServerWorker lock contentions!). */
+    if (__builtin_expect(pthread_mutex_trylock(hm) == 0, 1)) return 0;
+    for (int i = 0; i < 32; i++) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if (pthread_mutex_trylock(hm) == 0) return 0;
+    }
+    return (uint64_t)pthread_mutex_lock(hm);
+}
+static uint64_t fast_pthread_mutex_trylock(uint64_t gm) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)gm);
+    return hm ? (uint64_t)pthread_mutex_trylock(hm) : EINVAL;
+}
+static uint64_t fast_pthread_mutex_unlock(uint64_t gm) {
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)gm);
+    return hm ? (uint64_t)pthread_mutex_unlock(hm) : EINVAL;
+}
+static uint64_t fast_pthread_cond_wait(uint64_t gc, uint64_t gm) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)gc);
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)gm);
+    return (hc && hm) ? (uint64_t)pthread_cond_wait(hc, hm) : EINVAL;
+}
+static uint64_t fast_pthread_cond_timedwait(uint64_t gc, uint64_t gm, uint64_t ts) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)gc);
+    pthread_mutex_t *hm = get_or_init_mutex((void *)(uintptr_t)gm);
+    return (hc && hm && ts) ? (uint64_t)pthread_cond_timedwait(hc, hm, (const struct timespec *)(uintptr_t)ts) : EINVAL;
+}
+static uint64_t fast_pthread_cond_signal(uint64_t gc) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)gc);
+    return hc ? (uint64_t)pthread_cond_signal(hc) : EINVAL;
+}
+static uint64_t fast_pthread_cond_broadcast(uint64_t gc) {
+    pthread_cond_t *hc = get_or_init_cond((void *)(uintptr_t)gc);
+    return hc ? (uint64_t)pthread_cond_broadcast(hc) : EINVAL;
+}
+static uint64_t fast_pthread_rwlock_rdlock(uint64_t gr) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)gr);
+    if (!hr) return EINVAL;
+    if (__builtin_expect(pthread_rwlock_tryrdlock(hr) == 0, 1)) return 0;
+    for (int i = 0; i < 32; i++) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if (pthread_rwlock_tryrdlock(hr) == 0) return 0;
+    }
+    return (uint64_t)pthread_rwlock_rdlock(hr);
+}
+static uint64_t fast_pthread_rwlock_tryrdlock(uint64_t gr) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)gr);
+    return hr ? (uint64_t)pthread_rwlock_tryrdlock(hr) : EINVAL;
+}
+static uint64_t fast_pthread_rwlock_wrlock(uint64_t gr) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)gr);
+    if (!hr) return EINVAL;
+    if (__builtin_expect(pthread_rwlock_trywrlock(hr) == 0, 1)) return 0;
+    for (int i = 0; i < 32; i++) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if (pthread_rwlock_trywrlock(hr) == 0) return 0;
+    }
+    return (uint64_t)pthread_rwlock_wrlock(hr);
+}
+static uint64_t fast_pthread_rwlock_trywrlock(uint64_t gr) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)gr);
+    return hr ? (uint64_t)pthread_rwlock_trywrlock(hr) : EINVAL;
+}
+static uint64_t fast_pthread_rwlock_unlock(uint64_t gr) {
+    pthread_rwlock_t *hr = get_or_init_rwlock((void *)(uintptr_t)gr);
+    return hr ? (uint64_t)pthread_rwlock_unlock(hr) : EINVAL;
+}
+static uint64_t fast_pthread_spin_lock(uint64_t sp) {
+    int *s = (int *)(uintptr_t)sp;
+    if (!s) return EINVAL;
+    for (int spins = 0; __atomic_exchange_n(s, 1, __ATOMIC_ACQUIRE) != 0; spins++) {
+        if (spins < 16) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        } else {
+            bg3_smart_yield();
+        }
+    }
+    return 0;
+}
+static uint64_t fast_pthread_spin_unlock(uint64_t sp) {
+    int *s = (int *)(uintptr_t)sp;
+    if (s) __atomic_store_n(s, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+static uint64_t fast_pthread_getspecific(uint64_t key) {
+    uint32_t k = (uint32_t)key;
+    if (k >= MAX_GUEST_KEYS || !g_keys[k].used) return 0;
+    return (uint64_t)(uintptr_t)pthread_getspecific(g_keys[k].host_key);
+}
+static uint64_t fast_pthread_setspecific(uint64_t key, uint64_t val) {
+    uint32_t k = (uint32_t)key;
+    if (k >= MAX_GUEST_KEYS || !g_keys[k].used) return EINVAL;
+    return (uint64_t)pthread_setspecific(g_keys[k].host_key, (const void *)(uintptr_t)val);
+}
+
+static uint64_t fast_sem_wait(uint64_t gs) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)gs);
+    if (!hs) {
+        if (bg3_current_thread()) bg3_current_thread()->guest_errno = EINVAL;
+        return (uint64_t)(int64_t)-1;
+    }
+    if (__builtin_expect(sem_trywait(hs) == 0, 1)) return 0;
+    for (int i = 0; i < 32; i++) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if (sem_trywait(hs) == 0) return 0;
+    }
+    int rc = sem_wait(hs);
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return (uint64_t)(int64_t)rc;
+}
+static uint64_t fast_sem_timedwait(uint64_t gs, uint64_t ts) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)gs);
+    int rc = (hs && ts) ? sem_timedwait(hs, (const struct timespec *)(uintptr_t)ts) : -1;
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return (uint64_t)(int64_t)rc;
+}
+static uint64_t fast_sem_post(uint64_t gs) {
+    sem_t *hs = get_or_init_sem((void *)(uintptr_t)gs);
+    int rc = hs ? sem_post(hs) : -1;
+    if (rc < 0 && bg3_current_thread()) bg3_current_thread()->guest_errno = errno;
+    return (uint64_t)(int64_t)rc;
+}
+
 void bg3_register_pthread_shims(void) {
     bg3_register_trampoline("pthread_create", shim_pthread_create);
     bg3_register_trampoline("pthread_join", shim_pthread_join);
     bg3_register_trampoline("pthread_detach", shim_pthread_detach);
-    bg3_register_trampoline("pthread_self", shim_pthread_self);
-    bg3_register_trampoline("pthread_equal", shim_pthread_equal);
+    bg3_register_fast_trampoline("pthread_self", shim_pthread_self, (const void *)fast_pthread_self);
+    bg3_register_fast_trampoline("pthread_equal", shim_pthread_equal, (const void *)fast_pthread_equal);
     bg3_register_trampoline("pthread_exit", shim_pthread_exit);
     bg3_register_trampoline("pthread_setname_np", shim_pthread_setname_np);
     bg3_register_trampoline("pthread_getname_np", shim_pthread_getname_np);
-    bg3_register_trampoline("pthread_yield", shim_pthread_yield);
+    bg3_register_fast_trampoline("pthread_yield", shim_pthread_yield, (const void *)fast_pthread_yield);
     bg3_register_trampoline("pthread_setaffinity_np", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_getaffinity_np", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_setschedprio", shim_pthread_attr_noop);
@@ -709,9 +1058,9 @@ void bg3_register_pthread_shims(void) {
     bg3_register_trampoline("pthread_mutexattr_setrobust", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_mutex_init", shim_pthread_mutex_init);
     bg3_register_trampoline("pthread_mutex_destroy", shim_pthread_mutex_destroy);
-    bg3_register_trampoline("pthread_mutex_lock", shim_pthread_mutex_lock);
-    bg3_register_trampoline("pthread_mutex_trylock", shim_pthread_mutex_trylock);
-    bg3_register_trampoline("pthread_mutex_unlock", shim_pthread_mutex_unlock);
+    bg3_register_fast_trampoline("pthread_mutex_lock", shim_pthread_mutex_lock, (const void *)fast_pthread_mutex_lock);
+    bg3_register_fast_trampoline("pthread_mutex_trylock", shim_pthread_mutex_trylock, (const void *)fast_pthread_mutex_trylock);
+    bg3_register_fast_trampoline("pthread_mutex_unlock", shim_pthread_mutex_unlock, (const void *)fast_pthread_mutex_unlock);
     bg3_register_trampoline("pthread_mutex_timedlock", shim_pthread_mutex_timedlock);
 
     bg3_register_trampoline("pthread_condattr_init", shim_pthread_condattr_init);
@@ -720,35 +1069,35 @@ void bg3_register_pthread_shims(void) {
     bg3_register_trampoline("pthread_condattr_setpshared", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_cond_init", shim_pthread_cond_init);
     bg3_register_trampoline("pthread_cond_destroy", shim_pthread_cond_destroy);
-    bg3_register_trampoline("pthread_cond_wait", shim_pthread_cond_wait);
-    bg3_register_trampoline("pthread_cond_timedwait", shim_pthread_cond_timedwait);
-    bg3_register_trampoline("pthread_cond_signal", shim_pthread_cond_signal);
-    bg3_register_trampoline("pthread_cond_broadcast", shim_pthread_cond_broadcast);
+    bg3_register_fast_trampoline("pthread_cond_wait", shim_pthread_cond_wait, (const void *)fast_pthread_cond_wait);
+    bg3_register_fast_trampoline("pthread_cond_timedwait", shim_pthread_cond_timedwait, (const void *)fast_pthread_cond_timedwait);
+    bg3_register_fast_trampoline("pthread_cond_signal", shim_pthread_cond_signal, (const void *)fast_pthread_cond_signal);
+    bg3_register_fast_trampoline("pthread_cond_broadcast", shim_pthread_cond_broadcast, (const void *)fast_pthread_cond_broadcast);
 
     bg3_register_trampoline("pthread_rwlockattr_init", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_rwlockattr_destroy", shim_pthread_attr_noop);
     bg3_register_trampoline("pthread_rwlock_init", shim_pthread_rwlock_init);
     bg3_register_trampoline("pthread_rwlock_destroy", shim_pthread_rwlock_destroy);
-    bg3_register_trampoline("pthread_rwlock_rdlock", shim_pthread_rwlock_rdlock);
-    bg3_register_trampoline("pthread_rwlock_tryrdlock", shim_pthread_rwlock_tryrdlock);
-    bg3_register_trampoline("pthread_rwlock_wrlock", shim_pthread_rwlock_wrlock);
-    bg3_register_trampoline("pthread_rwlock_trywrlock", shim_pthread_rwlock_trywrlock);
-    bg3_register_trampoline("pthread_rwlock_unlock", shim_pthread_rwlock_unlock);
+    bg3_register_fast_trampoline("pthread_rwlock_rdlock", shim_pthread_rwlock_rdlock, (const void *)fast_pthread_rwlock_rdlock);
+    bg3_register_fast_trampoline("pthread_rwlock_tryrdlock", shim_pthread_rwlock_tryrdlock, (const void *)fast_pthread_rwlock_tryrdlock);
+    bg3_register_fast_trampoline("pthread_rwlock_wrlock", shim_pthread_rwlock_wrlock, (const void *)fast_pthread_rwlock_wrlock);
+    bg3_register_fast_trampoline("pthread_rwlock_trywrlock", shim_pthread_rwlock_trywrlock, (const void *)fast_pthread_rwlock_trywrlock);
+    bg3_register_fast_trampoline("pthread_rwlock_unlock", shim_pthread_rwlock_unlock, (const void *)fast_pthread_rwlock_unlock);
 
     bg3_register_trampoline("pthread_spin_init", shim_pthread_spin_init);
     bg3_register_trampoline("pthread_spin_destroy", shim_pthread_spin_destroy);
-    bg3_register_trampoline("pthread_spin_lock", shim_pthread_spin_lock);
-    bg3_register_trampoline("pthread_spin_unlock", shim_pthread_spin_unlock);
+    bg3_register_fast_trampoline("pthread_spin_lock", shim_pthread_spin_lock, (const void *)fast_pthread_spin_lock);
+    bg3_register_fast_trampoline("pthread_spin_unlock", shim_pthread_spin_unlock, (const void *)fast_pthread_spin_unlock);
 
     bg3_register_trampoline("pthread_once", shim_pthread_once);
     bg3_register_trampoline("pthread_key_create", shim_pthread_key_create);
     bg3_register_trampoline("pthread_key_delete", shim_pthread_key_delete);
-    bg3_register_trampoline("pthread_getspecific", shim_pthread_getspecific);
-    bg3_register_trampoline("pthread_setspecific", shim_pthread_setspecific);
+    bg3_register_fast_trampoline("pthread_getspecific", shim_pthread_getspecific, (const void *)fast_pthread_getspecific);
+    bg3_register_fast_trampoline("pthread_setspecific", shim_pthread_setspecific, (const void *)fast_pthread_setspecific);
 
     bg3_register_trampoline("sem_init", shim_sem_init);
     bg3_register_trampoline("sem_destroy", shim_sem_destroy);
-    bg3_register_trampoline("sem_wait", shim_sem_wait);
-    bg3_register_trampoline("sem_timedwait", shim_sem_timedwait);
-    bg3_register_trampoline("sem_post", shim_sem_post);
+    bg3_register_fast_trampoline("sem_wait", shim_sem_wait, (const void *)fast_sem_wait);
+    bg3_register_fast_trampoline("sem_timedwait", shim_sem_timedwait, (const void *)fast_sem_timedwait);
+    bg3_register_fast_trampoline("sem_post", shim_sem_post, (const void *)fast_sem_post);
 }

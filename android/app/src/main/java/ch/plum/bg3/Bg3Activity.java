@@ -60,14 +60,15 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
             nativeSetEnv("BG3_VK_DRIVER_LIB", "");
             nativeSetEnv("BG3_VK_DRIVER_NAME", "");
         }
+        int preset = prefs.getInt(Launcher.PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
         int mode = prefs.getInt(Launcher.PREF_RES_MODE, 0);
         if (mode == 2) { maxW = 1920; maxH = 1080; }
         else if (mode == 1) { maxW = 1600; maxH = 900; }
         else { maxW = 1280; maxH = 720; }
 
-        int preset = prefs.getInt(Launcher.PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
         SaveManager.applyPerformancePreset(this, preset, maxW, maxH);
         nativeSetEnv("BG3_PRESENT_MODE", preset == SaveManager.PRESET_CUSTOM ? "" : "mailbox");
+        nativeSetEnv("BG3_FPS_CAP", preset == SaveManager.PRESET_CUSTOM ? "0" : "60");
         nativeSetEnv("BG3_STEAMDECK", preset == SaveManager.PRESET_CUSTOM ? "1" : "0");
 
         FrameLayout root = new FrameLayout(this);

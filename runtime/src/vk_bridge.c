@@ -198,8 +198,13 @@ DEF_VK_DIR10(vkCmdPipelineBarrier)
 #define TRY_REG_VK_DIR(n, fnname) \
     if (strcmp(name, #fnname) == 0) { \
         g_vkd_##fnname = (VkFn##n)host_fn; \
-        va = bg3_register_trampoline(tname, vk_dir_##fnname); \
-        w64_jit_register_direct(va, (const void *)vk_dir_##fnname); \
+        if ((n) <= 8 && strcmp(#fnname, "vkWaitForFences") != 0) { \
+            va = bg3_register_fast_trampoline(tname, vk_dir_##fnname, host_fn); \
+            w64_jit_register_fast_sysv(va, host_fn); \
+        } else { \
+            va = bg3_register_trampoline(tname, vk_dir_##fnname); \
+            w64_jit_register_direct(va, (const void *)vk_dir_##fnname); \
+        } \
     } else
 
 static VkPhysicalDevice g_vk_phys_dev = VK_NULL_HANDLE;
@@ -218,7 +223,7 @@ static int32_t vk_checked_tramp(SeCpu *c, void *ctx) {
         sysv_stack_arg(c, 2), sysv_stack_arg(c, 3),
         sysv_stack_arg(c, 4), sysv_stack_arg(c, 5)
     );
-    if ((int32_t)r < 0 && !((int32_t)r == VK_ERROR_OUT_OF_POOL_MEMORY && strcmp(cc->name, "vkAllocateDescriptorSets") == 0)) {
+    if ((int32_t)r < 0 && !(((int32_t)r == VK_ERROR_OUT_OF_POOL_MEMORY || (int32_t)r == VK_ERROR_FRAGMENTED_POOL) && strcmp(cc->name, "vkAllocateDescriptorSets") == 0)) {
         LOGW("%s returned VkResult=%d", cc->name, (int32_t)r);
     }
     return sysv_ret(c, r);
@@ -640,27 +645,71 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
     static uint64_t win_start_ns = 0;
     static uint64_t last_ns = 0;
     static uint64_t pres_acc_ns = 0;
+    static uint64_t pace_acc_ns = 0;
+    static uint64_t next_pace_ns = 0;
+    static int pace_init = 0;
+    static uint64_t pace_period_ns = 0;
     static double dt_ms_ring[128];
     static int win_frames = 0;
 
+    if (!pace_init) {
+        pace_init = 1;
+        const char *cap_env = getenv("BG3_FPS_CAP");
+        int cap = 60;
+        if (cap_env && cap_env[0] != '\0') {
+            cap = atoi(cap_env);
+        }
+        if (cap > 0 && cap <= 240) {
+            pace_period_ns = 1000000000ULL / (uint64_t)cap;
+            LOGI("Host 60-FPS kernel-sleep pacer enabled: cap=%d (period=%.2fms)",
+                 cap, (double)pace_period_ns / 1e6);
+        } else {
+            pace_period_ns = 0;
+            LOGI("Host frame pacer disabled (uncapped)");
+        }
+    }
+
+    /* Drift-compensated kernel-sleep frame pacer (0% CPU & 0% GPU while idling!).
+     * Only sleeps when the frame finished ahead of the 16.67ms budget; zero cost when behind. */
+    uint64_t t_end = t_post;
+    if (pace_period_ns > 0) {
+        if (next_pace_ns == 0 || t_post >= next_pace_ns) {
+            next_pace_ns = t_post + pace_period_ns;
+        } else {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(next_pace_ns / 1000000000ULL);
+            ts.tv_nsec = (long)(next_pace_ns % 1000000000ULL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            t_end = vk_now_ns();
+            if (t_end > t_post) {
+                pace_acc_ns += (t_end - t_post);
+            }
+            next_pace_ns += pace_period_ns;
+            if (t_end > next_pace_ns) {
+                next_pace_ns = t_end + pace_period_ns;
+            }
+        }
+    }
+
     frames++;
     if (win_start_ns == 0) {
-        win_start_ns = t_post;
-        last_ns = t_post;
+        win_start_ns = t_end;
+        last_ns = t_end;
     } else {
-        double dt_ms = (double)(t_post - last_ns) / 1e6;
-        last_ns = t_post;
+        double dt_ms = (double)(t_end - last_ns) / 1e6;
+        last_ns = t_end;
         pres_acc_ns += (t_post - t_pre);
         if (win_frames < 128) {
             dt_ms_ring[win_frames] = dt_ms;
         }
         win_frames++;
-        uint64_t elapsed_ns = t_post - win_start_ns;
+        uint64_t elapsed_ns = t_end - win_start_ns;
         if (win_frames >= 120 || elapsed_ns >= 2000000000ULL) {
             double sec = (double)elapsed_ns / 1e9;
             double fps = sec > 0.001 ? ((double)win_frames / sec) : 0.0;
             double avg_ms = win_frames > 0 ? ((sec * 1000.0) / (double)win_frames) : 0.0;
             double pres_ms = win_frames > 0 ? ((double)pres_acc_ns / 1e6 / (double)win_frames) : 0.0;
+            double pace_ms = win_frames > 0 ? ((double)pace_acc_ns / 1e6 / (double)win_frames) : 0.0;
             int n = win_frames < 128 ? win_frames : 128;
             /* Insertion sort small array for exact P95 & max frame time. */
             for (int i = 1; i < n; i++) {
@@ -680,10 +729,11 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
             unsigned long long y_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_yield_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
             unsigned long long f_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_futex_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
             int gpu_pct = vk_read_adreno_gpu_busy();
-            LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% frames=%llu",
-                 fps, avg_ms, p95_ms, max_ms, pres_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)frames);
-            win_start_ns = t_post;
+            LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms pace=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% frames=%llu",
+                 fps, avg_ms, p95_ms, max_ms, pres_ms, pace_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)frames);
+            win_start_ns = t_end;
             pres_acc_ns = 0;
+            pace_acc_ns = 0;
             win_frames = 0;
         }
     }
