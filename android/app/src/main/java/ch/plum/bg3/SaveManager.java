@@ -105,7 +105,7 @@ public final class SaveManager {
         putInt(entries, "FrameCapFPS", 60);
         putInt(entries, "VSync", 0);
 
-        if (preset == PRESET_PERF_60 || preset == PRESET_NATIVE_NO_FSR) {
+        if (preset == PRESET_PERF_60) {
             // Act 3 handheld preset (BG3 Patch 8 uses inverted quality indices: 0=Ultra/High, 2/3=Low).
             // Verified directly against BG3's own "Low" preset output in graphicSettings.lsx.
             putStr(entries, "CurrentSettings", "Low");
@@ -129,12 +129,33 @@ public final class SaveManager {
             putInt(entries, "AntiAliasing", 0);
             putInt(entries, "CASEnabled", 0);
             putInt(entries, "TripleBuffering", 0);
-            if (preset == PRESET_NATIVE_NO_FSR) {
-                putInt(entries, "ResolutionUpscaleType", 0); // Native resolution, no FSR upscaling
-            } else {
-                putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-                putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
-            }
+            putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
+            putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
+        } else if (preset == PRESET_NATIVE_NO_FSR) {
+            // Native resolution (no FSR) upgraded quality preset: sharp Medium/High textures,
+            // 8x AF, Medium models/animations, Bloom ON, tuned for locked 60 FPS at lower load.
+            putStr(entries, "CurrentSettings", "Custom");
+            putInt(entries, "DynamicCrowds", 0);
+            putInt(entries, "AnimationLODDetail", 1);
+            putInt(entries, "ModelDetail", 1);
+            putInt(entries, "DetailDistance", 2);
+            putInt(entries, "InstanceDistance", 2);
+            putInt(entries, "ShadowQuality", 2);
+            putInt(entries, "CloudsQuality", 3);
+            putInt(entries, "FogQuality", 3);
+            putInt(entries, "TerrainTextureDetail", 1);
+            putInt(entries, "TextureDetail", 1);
+            putInt(entries, "TextureFiltering", 1);
+            putInt(entries, "SSAOEnabled", 0);
+            putInt(entries, "DOF", 0);
+            putInt(entries, "DOFQuality", 0);
+            putInt(entries, "SSSS", 0);
+            putInt(entries, "BloomEnabled", 1);
+            putInt(entries, "GodRaysEnabled", 0);
+            putInt(entries, "AntiAliasing", 0);
+            putInt(entries, "CASEnabled", 0);
+            putInt(entries, "TripleBuffering", 0);
+            putInt(entries, "ResolutionUpscaleType", 0); // Native resolution, no FSR upscaling
         } else if (preset == PRESET_BALANCED) {
             putStr(entries, "CurrentSettings", "Medium");
             putInt(entries, "DynamicCrowds", 0);

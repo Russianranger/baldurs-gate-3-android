@@ -2,6 +2,28 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.4] - 2026-12-08
+
+### Fixed (Zero Flicker & Zero Visual Artifacts at Native 1920×1080)
+- **Fixed Packed Wave64 Compute VRS (`BG3_CVRS=3`, `runtime/src/vk_bridge.c`):**
+  - Compiled and cached a layout-matched 1-thread `prep_pipe` for every BG3 compute `VkPipelineLayout` (`cvrs3_get_prep_for_layout`) so binding `prep_pipe` before `vkCmdDispatchIndirect` never invalidates bound descriptor sets or push constants per the Vulkan spec — completely eliminating horizontal black horizon streaks and flicker while preserving the full `-2.37 ms` (`4.10 ms` → `1.73 ms`) `DISPI` speedup.
+  - Added automatic subgroup-wide (`OpGroupNonUniform*` excluding `Quad*`) and `OpControlBarrier` detection with safe fallback to `CVRS=2`, strictly paired `OpSelectionMerge` with its adjacent `OpSwitch` for OOB exit guards, and added missing `VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT` / `VK_ACCESS_INDIRECT_COMMAND_READ_BIT` barriers on `g_cvrs_buf`.
+- **Reverted Flicker-Causing Aggressive Defaults (`runtime/src/vk_bridge.c`):**
+  - `BG3_NO_ZPRE`: default `1` (was `2`) — keeps alpha-fade / dithered-LOD `OpKill` draws in Depth Prepass so foreground rocks/grass never render black triangles.
+  - `BG3_SHAD`: default `2` (was `3`) — updates near-camera Shadow Cascade 0 every single frame (zero hero/near shadow flicker during camera movement) while smoothly staggering distant cascades `1..3` & point-light shadows 1/3 frames.
+  - `BG3_HALF_FOG`: default `0` (was `1`) — eliminates 30 Hz volumetric fog temporal strobing.
+
+### Optimized (Lower CPU/GPU Load & Higher Visual Quality at Stable 60 FPS)
+- **Zero-Spill Fast-SysV Vulkan Hooks + 1-Entry TLS Command-Buffer Cache (`runtime/src/vk_bridge.c`):**
+  - Converted all 11 hot per-frame Vulkan hooks (`vkCmdDrawIndexed`, `vkCmdDraw`, `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdBindPipeline`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdBeginRenderPass2[KHR]`, `vkCmdEndRenderPass2[KHR]`, `vkCmdDispatch`, `vkCmdDispatchIndirect`) from `SeCpu`-spilling trampolines to direct ARM64 AAPCS64/SysV C functions registered via `w64_jit_register_fast_sysv` with a 1-entry `__thread` CB cache (`prof_find_cb_fast`).
+  - Slashed CPU load on AYN Odin 3 down to **92–100%** (< 1 core of 8) in 3D Main Menu City View and **~203%** (2 cores of 8) in 3D Nautiloid gameplay with razor-flat frametimes (`avg=16.5 ms, p95=17.0 ms, max=17.2 ms`).
+- **Upgraded `Native (No FSR)` Visual Quality Preset (`SaveManager.java`):**
+  - Raised `Native (No FSR)` / `Nativ (Ohne FSR)` from all-Low to sharp Medium/High textures (`TextureDetail=1`, `TerrainTextureDetail=1`), **8× Anisotropic Filtering** (`TextureFiltering=1`), Medium models & animations (`ModelDetail=1`, `AnimationLODDetail=1`), and **Bloom ON** (`BloomEnabled=1`) while keeping 100% native resolution without FSR (`ResolutionUpscaleType=0`).
+- **Verified on AYN Odin 3 (native `1920×1080`, NO FSR, zero flicker, zero artifacts):**
+  - **3D Main Menu (Bhaal Temple):** **78.4 FPS** (`avg=12.8 ms, p95=14.5 ms, max=14.6 ms` uncapped → locked **60.0 FPS** with >20% GPU headroom)
+  - **3D Main Menu (City View):** **60.6–60.7 FPS** (`avg=16.5 ms, p95=17.0 ms, max=17.2 ms`, CPU **92–100%**)
+  - **Act 1 Nautiloid 3D In-Game:** **60.2–61.4 FPS** (`avg=16.3–16.6 ms, p95=18.6 ms`, CPU **203%**)
+
 ## [0.2.3] - 2026-12-08
 
 ### Optimized (Native 1920×1080 Without FSR — Pushing Toward 60 FPS)

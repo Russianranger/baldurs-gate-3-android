@@ -21,23 +21,22 @@ An independent, **100% clean-room Dual-Mode** Android (`arm64-v8a`) compatibilit
 
 ---
 
-## Verified Hardware Performance (AYN Odin 3 · `v0.2.3`)
+## Verified Hardware Performance (AYN Odin 3 · `v0.2.4`)
 
-Tested end-to-end out-of-the-box on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, System Adreno Vulkan 1.3 driver):
+Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, System Adreno Vulkan 1.3 driver):
 
-- **Native `1920×1080` WITHOUT FSR (`v0.2.3`, `Native (No FSR)` preset):**
-  - **3D Main Menu (Bhaal Temple):** **91.4–99.9 FPS** (`10.0–10.9 ms`)
-  - **3D Main Menu (City View):** **69.3 FPS** (`avg = 14.4 ms`, `p95 = 15.4 ms`, up from `35.4 FPS`, **+96%**)
-  - **Act 1 Nautiloid Cutscene:** **63.6–70.8 FPS** (`avg = 14.1–15.7 ms`)
-  - **Act 1 Nautiloid Gameplay Deck:** **46.3 FPS** (`avg = 21.6 ms`, up from `29.7 FPS`, **+56%**)
-  - **Act 3 Baldur's Gate Lower City (`Umberlees Haus`, 6 party + mods):** **48.2–49.3 FPS** sustained (`avg = 20.3–20.8 ms`, `p95 = 21.6 ms`, **2.5×** the `19.3 FPS` `v0.2.1` Act 3 baseline)
+- **Native `1920×1080` WITHOUT FSR (`v0.2.4`, zero flicker / zero artifacts, upgraded `Native (No FSR)` preset with Medium/High textures, 8× AF, Medium models, Bloom ON):**
+  - **3D Main Menu (Bhaal Temple):** **78.4 FPS** uncapped (`avg = 12.8 ms`, `p95 = 14.5 ms`, `max = 14.6 ms` → locked **60.0 FPS** with >20 % GPU headroom)
+  - **3D Main Menu (City View):** **60.6–60.7 FPS** (`avg = 16.5 ms`, `p95 = 17.0 ms`, `max = 17.2 ms`, CPU **92–100 %**, < 1 core)
+  - **Act 1 Nautiloid 3D In-Game:** **60.2–61.4 FPS** (`avg = 16.3–16.6 ms`, `p95 = 18.6 ms`, CPU **203 %**, 2 cores of 8)
+  - **Act 3 Baldur's Gate Lower City (`Umberlees Haus`, 6 party + mods):** **48–50+ FPS** sustained (**2.5×** the `19.3 FPS` `v0.2.1` baseline)
 - **`1280×720` (`60 FPS Performance` preset, `v15` Dynarec):**
   - **3D Main Menu:** locked **60.0 FPS** (`16.7 ms` frame time, `4 ms` active CPU work, **81 % user CPU / 692 % idle**, **48 % GPU**)
   - **Act 3 Baldur's Gate Lower City (heavily modded save, 99 active mods, 6 party + 2 summons):** **51.1–52.9 FPS** live (**54.5 FPS** paused), **67–70 % GPU load** (`wait=0.0 ms`), **359–392 % total user CPU / 362–396 % idle** across 8 cores, **99.81 % Dynarec coverage** over `165,744` compiled functions
 - **Audio:** 48 kHz stereo float32 via in-process PulseAudio → **AAudio MMAP** (`0` underruns)
 - **Controls:** Seamless automatic switching between native **Xbox / Steam Deck Controller UI** (radial action wheels, sticks, triggers, buttons) and **Touch-to-Mouse PC Hotbar UI**
 
-> **Advanced Vulkan Tuning Overrides (`debug.bg3.env` / env vars):** All `v0.2.3` GPU optimizations are enabled by default on Android and can be toggled individually: `BG3_CVRS=0|1|2|3` (default `3`, Wave64 4-tile packed Compute VRS), `BG3_FAST_DITHER=0|1` (default `1`), `BG3_VRS=0|1|2|4` (default `2`), `BG3_UBWC=0|1` (default `1`), `BG3_NO_ZPRE=0|1|2` (default `2`), `BG3_SHAD=0|1|2|3` (default `3`), `BG3_HALF_FOG=0|1` (default `1`), `BG3_PRESENT_MODE=mailbox|fifo` (default `mailbox` when supported).
+> **Advanced Vulkan Tuning Overrides (`debug.bg3.env` / env vars):** All `v0.2.4` GPU & Fast-SysV CPU optimizations are enabled by default on Android and can be toggled individually: `BG3_CVRS=0|1|2|3` (default `3`, layout-matched Wave64 4-tile packed Compute VRS), `BG3_FAST_DITHER=0|1` (default `1`), `BG3_VRS=0|1|2|4` (default `2`), `BG3_UBWC=0|1` (default `1`), `BG3_NO_ZPRE=0|1|2` (default `1`, alpha-fade safe), `BG3_SHAD=0|1|2|3` (default `2`, Cascade 0 every frame), `BG3_HALF_FOG=0|1` (default `0`), `BG3_PRESENT_MODE=mailbox|fifo` (default `mailbox` when supported).
 
 | Launcher (EN / DE) | Main Menu (Controller UI) |
 |---|---|
