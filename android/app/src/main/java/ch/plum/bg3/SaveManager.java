@@ -1,5 +1,6 @@
 package ch.plum.bg3;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
@@ -105,46 +106,24 @@ public final class SaveManager {
         putInt(entries, "FrameCapFPS", 60);
         putInt(entries, "VSync", 0);
 
+        boolean lowRam = isLowRamDevice(ctx);
+
         if (preset == PRESET_PERF_60) {
-            // Act 3 handheld preset (BG3 Patch 8 uses inverted quality indices: 0=Ultra/High, 2/3=Low).
-            // Verified directly against BG3's own "Low" preset output in graphicSettings.lsx.
-            putStr(entries, "CurrentSettings", "Low");
-            putInt(entries, "DynamicCrowds", 0);
-            putInt(entries, "AnimationLODDetail", 2);
-            putInt(entries, "ModelDetail", 2);
-            putInt(entries, "DetailDistance", 2);
-            putInt(entries, "InstanceDistance", 2);
-            putInt(entries, "ShadowQuality", 2);
-            putInt(entries, "CloudsQuality", 3);
-            putInt(entries, "FogQuality", 3);
-            putInt(entries, "TerrainTextureDetail", 3);
-            putInt(entries, "TextureDetail", 3);
-            putInt(entries, "TextureFiltering", 2);
-            putInt(entries, "SSAOEnabled", 0);
-            putInt(entries, "DOF", 0);
-            putInt(entries, "DOFQuality", 0);
-            putInt(entries, "SSSS", 0);
-            putInt(entries, "BloomEnabled", 0);
-            putInt(entries, "GodRaysEnabled", 0);
-            putInt(entries, "AntiAliasing", 0);
-            putInt(entries, "CASEnabled", 0);
-            putInt(entries, "TripleBuffering", 0);
-            putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", 3);              // Ultra Performance (crisp 720p UI + cool 60 FPS in Act 3)
-        } else if (preset == PRESET_NATIVE_NO_FSR) {
-            // Native resolution (no FSR) upgraded quality preset: sharp Medium/High textures,
-            // 8x AF, Medium models/animations, Bloom ON, tuned for locked 60 FPS at lower load.
+            // Crisp 60-FPS handheld preset (BG3 Patch 8 uses inverted quality indices: 0=High, 2/3=Low).
+            // Never use FSR2 Ultra Performance (3 = 33% / 360p at 1080p): use FSR 2.2 Quality (1 = 67%,
+            // 1280x720 internal at 1080p) on >9.5 GB devices and Balanced (2 = 59%) on 8 GB / 720p,
+            // paired with FidelityFX CAS sharpening and native 1x1 lighting (BG3_CVRS=0).
             putStr(entries, "CurrentSettings", "Custom");
             putInt(entries, "DynamicCrowds", 0);
-            putInt(entries, "AnimationLODDetail", 1);
-            putInt(entries, "ModelDetail", 1);
+            putInt(entries, "AnimationLODDetail", lowRam ? 2 : 1);
+            putInt(entries, "ModelDetail", lowRam ? 2 : 1);
             putInt(entries, "DetailDistance", 2);
             putInt(entries, "InstanceDistance", 2);
             putInt(entries, "ShadowQuality", 2);
             putInt(entries, "CloudsQuality", 3);
             putInt(entries, "FogQuality", 3);
-            putInt(entries, "TerrainTextureDetail", 1);
-            putInt(entries, "TextureDetail", 1);
+            putInt(entries, "TerrainTextureDetail", lowRam ? 2 : 1);
+            putInt(entries, "TextureDetail", lowRam ? 2 : 1);
             putInt(entries, "TextureFiltering", 1);
             putInt(entries, "SSAOEnabled", 0);
             putInt(entries, "DOF", 0);
@@ -152,30 +131,63 @@ public final class SaveManager {
             putInt(entries, "SSSS", 0);
             putInt(entries, "BloomEnabled", 1);
             putInt(entries, "GodRaysEnabled", 0);
-            putInt(entries, "AntiAliasing", 0);
-            putInt(entries, "CASEnabled", 0);
+            putInt(entries, "AntiAliasing", 0);         // FSR 2.2 handles temporal AA
+            putInt(entries, "CASEnabled", 1);
+            putFloat(entries, "CASSharpness", 0.65f);
             putInt(entries, "TripleBuffering", 0);
-            putInt(entries, "ResolutionUpscaleType", 0); // Native resolution, no FSR upscaling
-        } else if (preset == PRESET_BALANCED) {
-            putStr(entries, "CurrentSettings", "Medium");
+            putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
+            putInt(entries, "FSR2Mode", (!lowRam && maxW >= 1600) ? 1 : 2); // 1=Quality (67%), 2=Balanced (59%)
+        } else if (preset == PRESET_NATIVE_NO_FSR) {
+            // 100% Native resolution (no FSR) sharp preset: High textures + 16x AF on >9.5 GB devices,
+            // TAA + FidelityFX CAS sharpening (zero jaggies, zero 2x2 coarse lighting).
+            putStr(entries, "CurrentSettings", "Custom");
             putInt(entries, "DynamicCrowds", 0);
             putInt(entries, "AnimationLODDetail", 1);
             putInt(entries, "ModelDetail", 1);
+            putInt(entries, "DetailDistance", lowRam ? 2 : 1);
+            putInt(entries, "InstanceDistance", lowRam ? 2 : 1);
+            putInt(entries, "ShadowQuality", lowRam ? 2 : 1);
+            putInt(entries, "CloudsQuality", 3);
+            putInt(entries, "FogQuality", 3);
+            putInt(entries, "TerrainTextureDetail", lowRam ? 1 : 0);
+            putInt(entries, "TextureDetail", lowRam ? 1 : 0);
+            putInt(entries, "TextureFiltering", lowRam ? 1 : 0);
+            putInt(entries, "SSAOEnabled", 0);
+            putInt(entries, "DOF", 0);
+            putInt(entries, "DOFQuality", 0);
+            putInt(entries, "SSSS", 0);
+            putInt(entries, "BloomEnabled", 1);
+            putInt(entries, "GodRaysEnabled", 0);
+            putInt(entries, "AntiAliasing", 2);         // TAA (smooth edges, no pixel shimmer)
+            putInt(entries, "CASEnabled", 1);
+            putFloat(entries, "CASSharpness", 0.65f);
+            putInt(entries, "TripleBuffering", 0);
+            putInt(entries, "ResolutionUpscaleType", 0); // 100% Native resolution, no FSR upscaling
+        } else if (preset == PRESET_BALANCED) {
+            // High-detail balanced preset: FSR 2.2 Ultra Quality (0 = 77% = 1478x832 at 1080p) + CAS.
+            putStr(entries, "CurrentSettings", "Medium");
+            putInt(entries, "DynamicCrowds", 0);
+            putInt(entries, "AnimationLODDetail", lowRam ? 1 : 0);
+            putInt(entries, "ModelDetail", lowRam ? 1 : 0);
             putInt(entries, "DetailDistance", 1);
             putInt(entries, "InstanceDistance", 1);
             putInt(entries, "ShadowQuality", 1);
             putInt(entries, "CloudsQuality", 2);
             putInt(entries, "FogQuality", 2);
-            putInt(entries, "TerrainTextureDetail", 1);
-            putInt(entries, "TextureDetail", 1);
-            putInt(entries, "TextureFiltering", 1);
+            putInt(entries, "TerrainTextureDetail", lowRam ? 1 : 0);
+            putInt(entries, "TextureDetail", lowRam ? 1 : 0);
+            putInt(entries, "TextureFiltering", lowRam ? 1 : 0);
             putInt(entries, "SSAOEnabled", 0);
             putInt(entries, "DOF", 0);
             putInt(entries, "DOFQuality", 0);
             putInt(entries, "SSSS", 0);
+            putInt(entries, "BloomEnabled", 1);
+            putInt(entries, "AntiAliasing", 0);         // FSR 2.2 handles temporal AA
+            putInt(entries, "CASEnabled", 1);
+            putFloat(entries, "CASSharpness", 0.65f);
             putInt(entries, "TripleBuffering", 0);
             putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", 1);              // Quality
+            putInt(entries, "FSR2Mode", 0);              // Ultra Quality (77%)
         }
 
         StringBuilder sb = new StringBuilder(4096);
@@ -215,12 +227,28 @@ public final class SaveManager {
         }
     }
 
+    private static boolean isLowRamDevice(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                return mi.totalMem > 0 && mi.totalMem <= (9500L * 1024L * 1024L);
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static void putInt(Map<String, String[]> map, String key, int value) {
         map.put(key, new String[] { "0", "int32", String.valueOf(value) });
     }
 
     private static void putStr(Map<String, String[]> map, String key, String value) {
         map.put(key, new String[] { "1", "LSString", value });
+    }
+
+    private static void putFloat(Map<String, String[]> map, String key, float value) {
+        map.put(key, new String[] { "2", "float", String.format(java.util.Locale.US, "%.4f", value) });
     }
 
     private static String escapeXml(String s) {

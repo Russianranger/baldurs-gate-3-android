@@ -542,9 +542,9 @@ static uint64_t g_pf_drawind = 0, g_pf_disp = 0, g_pf_dispi = 0, g_pf_bar = 0;
 static uint64_t g_pf_zpre_skip = 0, g_pf_zpre_kept = 0;
 static uint32_t g_stat_zp_skip = 0, g_stat_zp_disc = 0, g_stat_zp_cull0 = 0;
 static uint32_t g_stat_gb_eq_nodisc = 0, g_stat_gb_eq_disc = 0, g_stat_gb_eq_cull0 = 0, g_stat_gb_w1 = 0;
-static int g_cvrs_mode = -1;     /* BG3_CVRS: 0=off, 1=2x1, 2=2x2, 3=Wave64 4-tile packed 2x2 (Android default=3) */
+static int g_cvrs_mode = -1;     /* BG3_CVRS: 0=off (default=0 for native 1x1 sharp lighting), 1=2x1, 2=2x2, 3=Wave64 4-tile packed 2x2 */
 static int g_fast_dither = -1;   /* BG3_FAST_DITHER: 0=off, 1=clean-room zero-shared-mem 2-tap dither resolve (Android default=1) */
-static int g_fp16_mode = -1;     /* BG3_FP16: 0=off, 1=fragment RelaxedPrecision, 2=fragment+compute (Android default=2) */
+static int g_fp16_mode = -1;     /* BG3_FP16: 0=off, 1=fragment RelaxedPrecision, 2=fragment+compute */
 static uint32_t g_cvrs_patched = 0;
 static uint32_t g_cvrs_sg_fallback = 0;
 static uint32_t g_dither_patched = 0;
@@ -555,11 +555,9 @@ static int g_swapchain_mailbox = 0;
 static inline int vk_cvrs_mode(void) {
     if (g_cvrs_mode < 0) {
         const char *e = getenv("BG3_CVRS");
-#ifdef __ANDROID__
-        g_cvrs_mode = (e && e[0]) ? atoi(e) : 3;
-#else
+        /* Default OFF (0): native 1x1 per-pixel deferred lighting avoids 2x2 coarse pixelation
+         * at 1080p and avoids double-downscaling / temporal shimmer when combined with FSR 2.2. */
         g_cvrs_mode = (e && e[0]) ? atoi(e) : 0;
-#endif
     }
     return g_cvrs_mode;
 }

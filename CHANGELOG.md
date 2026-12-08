@@ -2,6 +2,18 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.8] - 2026-12-08
+
+### Fixed (Crisp Full HD 1080p — Eliminated Pixelated 360p FSR2 & 2×2 Coarse Lighting)
+- **Replaced Ultra Performance FSR2 (`33%` = `640×360` at 1080p) with Sharp FSR 2.2 Quality / Ultra Quality + FidelityFX CAS (`SaveManager.java`):**
+  - The default `60 FPS Performance` preset previously hardcoded `FSR2Mode=3` (Ultra Performance = 33% per axis → `640×360` internal at 1080p!) along with `TextureDetail=3` (Lowest), `TerrainTextureDetail=3` (Lowest), `TextureFiltering=2`, and `CASEnabled=0`, making 1080p look heavily pixelated even when Full HD was selected in the launcher.
+  - **`60 FPS Performance`** now uses **FSR 2.2 Quality** (`FSR2Mode=1`, 67% = `1280×720` internal at 1080p on `>9.5 GB` devices; Balanced `FSR2Mode=2` on 8 GB / 720p) + **FidelityFX CAS sharpening** (`CASEnabled=1`, `CASSharpness=0.65`) + sharp Medium/High textures (`TextureDetail=1`, 8× AF on `>9.5 GB`; `TextureDetail=2` on 8 GB RAM).
+  - **`Native (No FSR)`** now enables **TAA (`AntiAliasing=2`)** + **FidelityFX CAS (`0.65`)** + High textures & 16× AF (`0/0/0` on `>9.5 GB`; `1/1/1` on 8 GB) instead of `AntiAliasing=0` (eliminating harsh jagged edges and shimmering).
+  - **`Balanced`** now uses **FSR 2.2 Ultra Quality** (`FSR2Mode=0`, 77% = `1478×832` internal at 1080p) + FidelityFX CAS (`0.65`) + High textures & models on `>9.5 GB` devices.
+- **Native `1×1` Per-Pixel Deferred Lighting Default (`BG3_CVRS=0`, `runtime/src/vk_bridge.c`, `Bg3Activity.java`):**
+  - Previously `BG3_CVRS=3` forced `2×2` coarse lighting blocks across ALL presets and resolutions — cutting lighting resolution to `960×540` blocks in Native 1080p and `320×180` blocks when stacked with FSR 2.2.
+  - Defaulting `BG3_CVRS=0` restores true `1×1` per-pixel lighting across every preset while keeping all 100% lossless optimizations active (`BG3_UBWC=1` Vulkan 1.3 `STORE_OP_NONE`, `BG3_FAST_DITHER=1`, Fast-SysV Vulkan hooks, 60 Hz FIFO pacing, and all `v0.2.5` 8 GB RAM safeguards).
+
 ## [0.2.7] - 2026-12-08
 
 ### Fixed (Eliminated Title Screen Shadow, VRS & MAILBOX/OLED Flicker)
