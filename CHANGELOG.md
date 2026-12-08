@@ -2,6 +2,28 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.3] - 2026-12-08
+
+### Optimized (Native 1920×1080 Without FSR — Pushing Toward 60 FPS)
+- **Packed Wave64 Compute VRS for Tiled Deferred Lighting (`BG3_CVRS=3`, default on Android, `runtime/src/vk_bridge.c`):**
+  - Rewrites BG3's `8×8` tiled deferred-lighting compute shaders (`DISPI`) to pack **4 adjacent `8×8` tiles** into a single full **64-thread Adreno Wave64** workgroup (`2×2` coarse shading with quad-uniform lanes and 2×2 pixel scatter, zero cross-tile `QuadSwap` bleed), paired with a clean-room 1-thread `PhysicalStorageBuffer64` indirect-dispatch packer (`0` descriptor sets, zero disturbance to BG3's pipeline layouts) and automatic fallback to `mode=2` if `bufferDeviceAddress` is unavailable.
+  - Slashed deferred lighting on Nautiloid from **`11.41 ms` → `3.69 ms`** (**3.1× faster**, `-7.72 ms`) and in Act 3 Lower City to **`1.68 ms`** with crisp native-1080p edges and zero visual artifacts.
+- **Clean-Room Zero-Shared-Memory Dither-Resolve Compute Shader (`BG3_FAST_DITHER=1`, default on Android):**
+  - Replaces the `16×16` workgroup-shared-memory dither-resolve pass (`3.34–3.72 ms`) with a clean-room zero-shared-memory 2-tap horizontal resolve (`0.14–0.18 ms`, **-3.2 ms** saved per frame).
+- **Upgraded Depth Prepass Elimination (`BG3_NO_ZPRE=2`, default on Android):**
+  - Extends Adreno LRZ depth-prepass skipping to all back-face-culled (`cull != NONE`) opaque draws (including camera-proximity dither meshes) while preserving exact alpha-cutout depth prepasses for double-sided (`cull == NONE`) foliage, grass, vines, hair, and flags.
+- **Refined VRS (`BG3_VRS=2`), Shadow Stagger (`BG3_SHAD=3`), & Removed Decal/Transparent Regression (`BG3_VT_AMORT=0`):**
+  - Keeps G-Buffer, Decals, and HDR Transparents crisp at `2×2` VRS (`1×1` on Depth & UI), uses `4×4` VRS only on smooth sky/atmosphere (`A2B10G10R10`) and screen-space AO (`R8`), and upgrades shadow cascade amortization (`BG3_SHAD=3`).
+  - Disabled `BG3_VT_AMORT` by default after GPU timestamp profiling revealed that skipping the `120×68` `tex=762` compute shader caused Decal (`a=5`) and Transparent (`f0=122`) passes to spike by up to `+25 ms` in Act 3 Lower City.
+- **`VK_PRESENT_MODE_MAILBOX_KHR` Default with 120 FPS Safety Ceiling:**
+  - Selects `MAILBOX` when supported (eliminating `FIFO` 120Hz/3 = 40.6 FPS VSync quantization cliffs, with `BG3_PRESENT_MODE=fifo` override) and enforces a 120 FPS kernel-sleep safety ceiling in uncapped mode so loading screens stay cool and quiet.
+- **Measured Out-of-the-Box on AYN Odin 3 (native `1920×1080`, NO FSR, zero debug props):**
+  - **3D Main Menu (Bhaal Temple):** `57.9 FPS` → **91.4–99.9 FPS** (`10.0–10.9 ms`)
+  - **3D Main Menu (City View):** `35.4 FPS` → **69.3 FPS** (`avg=14.4 ms, p95=15.4 ms`, **+96%**)
+  - **Act 1 Nautiloid Cutscene:** **63.6–70.8 FPS** (`avg=14.1–15.7 ms`)
+  - **Act 1 Nautiloid Gameplay Deck:** `29.7 FPS` → **46.3 FPS** (`avg=21.6 ms`, **+56%**)
+  - **Act 3 Baldur's Gate Lower City (`Umberlees Haus`):** `19.3 FPS` (`v0.2.1`) → `40.4 FPS` (`v0.2.2`) → **48.2–49.3 FPS** (`avg=20.3–20.8 ms, p95=21.6 ms`, **2.5×** baseline)
+
 ## [0.2.2] - 2026-12-07
 
 ### Added & Optimized (Native 1920×1080 Without FSR)

@@ -14,28 +14,30 @@ An independent, **100% clean-room Dual-Mode** Android (`arm64-v8a`) compatibilit
 |---|---|
 | **Dual-Mode Dynarec & JIT** (`jit/`) | Rust register-pinned **ARM64 Dynarec (`v15`)** + **Cranelift** fallback (`iced-x86`), 8-argument `fast_sysv` calls, direct hardware `BL`/`B` + ELF PLT chaining, automatic ARM64 `LDAR`/`STLR` TSO ordering + LSE atomics on `LOCK`/atomic functions, `.eh_frame` / `PT_GNU_EH_FRAME` decoding (374,589 FDEs), and persistent ASLR-safe disk cache (`bg3jit-v15-*.bin`). Supports both on-device **Lazy JIT** and host **Self-Build AOT (`bg3-aot`)** with seamless Lazy-JIT fallback. |
 | **ELF64 + SysV ABI Runtime** (`runtime/`) | Loads `bg3`, `libOsiris.so`, and `libBink2x64.so` at fixed virtual addresses (`0x140000000`, `0x150000000`, `0x158000000`), resolves 320,407 dynamic relocations, bridges glibc/pthreads/TLS (`FS:` base), 8-core thread pinning & 60 FPS pacer, translates `MADV_FREE` → `MADV_DONTNEED` for `mimalloc` PSS reclaim, activates BG3's native handheld (`SteamDeck=1`) memory profile, and adapts x86-64 allocator hints to Android's 39-bit VA space. |
-| **Graphics** (`runtime/src/vk_bridge.c`) | Direct native **Vulkan 1.3** SysV → ARM64 bridge (`libvulkan.so`) with `libadrenotools` custom Vulkan driver import (`.zip`/`.so`), translating `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtering Adreno 830 subgroup/FP16 quirks, selective hardware VRS (`VK_KHR_fragment_shading_rate`), UBWC G-Buffer compression & read-only depth `STORE_OP_DONT_CARE`, alpha-test-safe Adreno LRZ depth-prepass elimination, staggered temporal shadow & volumetric fog/VT compute amortization, capping reported unified VRAM to 6 GiB, and sanitizing swapchain presentation (`VK_SUBOPTIMAL_KHR`, 720p/900p/1080p cap). |
+| **Graphics** (`runtime/src/vk_bridge.c`) | Direct native **Vulkan 1.3** SysV → ARM64 bridge (`libvulkan.so`) with `libadrenotools` custom Vulkan driver import (`.zip`/`.so`), translating `VK_KHR_xlib_surface` → `VK_KHR_android_surface` (`ANativeWindow*`), filtering Adreno 830 subgroup/FP16 quirks, packed **Wave64 Compute VRS** (`4` tiles/workgroup) for tiled deferred lighting, clean-room zero-shared-memory dither resolve, selective hardware VRS (`VK_KHR_fragment_shading_rate`), UBWC G-Buffer compression & read-only depth `STORE_OP_DONT_CARE`, foliage-safe Adreno LRZ depth-prepass elimination, staggered temporal shadow & fog amortization, `MAILBOX` presentation with 120 FPS safety ceiling, capping reported unified VRAM to 6 GiB, and sanitizing swapchain presentation (`VK_SUBOPTIMAL_KHR`, 720p/900p/1080p cap). |
 | **Audio** (`runtime/src/pulse_bridge.c`, `alsa_bridge.c`) | In-process PulseAudio (`libpulse.so.0`) + ALSA (`libasound.so.2`) bridges streaming Wwise 48 kHz stereo float32 audio directly into a lock-free **AAudio MMAP** (`AAUDIO_PERFORMANCE_MODE_LOW_LATENCY`, `nice -16`) ring buffer. |
 | **Input & Windowing** (`runtime/src/sdl2_bridge.c`, `android/`) | Full 71-function SDL2 ABI bridge with native hardware gamepad support (`SDL_CONTROLLERDEVICEADDED`, sticks, triggers, D-pad, face/shoulder buttons), touch-to-mouse support, and an automatic translucent virtual pad that hides automatically when a physical controller is detected. |
 | **Launcher** (`android/`) | Bilingual **EN / DE** Android launcher with resolution selector (720p / 900p / 1080p), 60 FPS / Native (No FSR) / Balanced / Custom presets, Savegame Import/Export (`.lsv`/`.zip`), Custom Vulkan Driver Import (`.zip`/`.so`), folder / ZIP64 data importer, one-tap JIT cache management, **Copy Log**, and **Export Log (GitHub)** via Android SAF. |
 
 ---
 
-## Verified Hardware Performance (AYN Odin 3 · `v0.2.2`)
+## Verified Hardware Performance (AYN Odin 3 · `v0.2.3`)
 
-Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, System Adreno Vulkan 1.3 driver):
+Tested end-to-end out-of-the-box on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 24 GB RAM, System Adreno Vulkan 1.3 driver):
 
-- **Native `1920×1080` WITHOUT FSR (`v0.2.2`, `Native (No FSR)` preset):**
-  - **3D Main Menu:** **48.6 FPS** (`19.99 ms` GPU, `p95 = 21.5 ms`, up from `35.4 FPS`, **+37%**)
-  - **Act 3 Baldur's Gate Lower City (`Umberlees Haus`, 6 party + mods):** **39.1–40.4 FPS** sustained (`p95 = 26.4–27.7 ms`, **~2×** the `19.3 FPS` `v0.2.1` Act 3 baseline)
-  - **Act 3 (`Wyrmbrücke`):** **40.0–45.9 FPS** (up from `22.8 FPS`, **+75% to +101%**)
+- **Native `1920×1080` WITHOUT FSR (`v0.2.3`, `Native (No FSR)` preset):**
+  - **3D Main Menu (Bhaal Temple):** **91.4–99.9 FPS** (`10.0–10.9 ms`)
+  - **3D Main Menu (City View):** **69.3 FPS** (`avg = 14.4 ms`, `p95 = 15.4 ms`, up from `35.4 FPS`, **+96%**)
+  - **Act 1 Nautiloid Cutscene:** **63.6–70.8 FPS** (`avg = 14.1–15.7 ms`)
+  - **Act 1 Nautiloid Gameplay Deck:** **46.3 FPS** (`avg = 21.6 ms`, up from `29.7 FPS`, **+56%**)
+  - **Act 3 Baldur's Gate Lower City (`Umberlees Haus`, 6 party + mods):** **48.2–49.3 FPS** sustained (`avg = 20.3–20.8 ms`, `p95 = 21.6 ms`, **2.5×** the `19.3 FPS` `v0.2.1` Act 3 baseline)
 - **`1280×720` (`60 FPS Performance` preset, `v15` Dynarec):**
   - **3D Main Menu:** locked **60.0 FPS** (`16.7 ms` frame time, `4 ms` active CPU work, **81 % user CPU / 692 % idle**, **48 % GPU**)
   - **Act 3 Baldur's Gate Lower City (heavily modded save, 99 active mods, 6 party + 2 summons):** **51.1–52.9 FPS** live (**54.5 FPS** paused), **67–70 % GPU load** (`wait=0.0 ms`), **359–392 % total user CPU / 362–396 % idle** across 8 cores, **99.81 % Dynarec coverage** over `165,744` compiled functions
 - **Audio:** 48 kHz stereo float32 via in-process PulseAudio → **AAudio MMAP** (`0` underruns)
 - **Controls:** Seamless automatic switching between native **Xbox / Steam Deck Controller UI** (radial action wheels, sticks, triggers, buttons) and **Touch-to-Mouse PC Hotbar UI**
 
-> **Advanced Vulkan Tuning Overrides (`debug.bg3.env` / env vars):** All `v0.2.2` GPU optimizations are enabled by default on Android and can be toggled individually: `BG3_VRS=0|1|2` (default `2`), `BG3_UBWC=0|1` (default `1`), `BG3_NO_ZPRE=0|1` (default `1`), `BG3_SHAD=0|1|2` (default `2`), `BG3_HALF_FOG=0|1` (default `1`), `BG3_VT_AMORT=0|1` (default `1`).
+> **Advanced Vulkan Tuning Overrides (`debug.bg3.env` / env vars):** All `v0.2.3` GPU optimizations are enabled by default on Android and can be toggled individually: `BG3_CVRS=0|1|2|3` (default `3`, Wave64 4-tile packed Compute VRS), `BG3_FAST_DITHER=0|1` (default `1`), `BG3_VRS=0|1|2|4` (default `2`), `BG3_UBWC=0|1` (default `1`), `BG3_NO_ZPRE=0|1|2` (default `2`), `BG3_SHAD=0|1|2|3` (default `3`), `BG3_HALF_FOG=0|1` (default `1`), `BG3_PRESENT_MODE=mailbox|fifo` (default `mailbox` when supported).
 
 | Launcher (EN / DE) | Main Menu (Controller UI) |
 |---|---|

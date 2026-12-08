@@ -390,10 +390,12 @@ typedef struct ProfCBInfo {
     int32_t open_rec;
     uint32_t cur_draws;
     uint32_t cur_cpipe;
+    uint64_t cur_cpipe_h;
     uint8_t skip_draws;
     uint8_t in_zpre_rp;
     uint8_t skip_gpipe;
     uint8_t is_vt_cpipe;
+    uint8_t is_cvrs3_cpipe;
 } ProfCBInfo;
 
 typedef struct ProfPipeInfo {
@@ -410,6 +412,7 @@ typedef struct ProfShaderInfo {
     uint32_t tex;
     uint32_t imgw;
     uint32_t fp16_dec;
+    uint8_t is_cvrs3;
 } ProfShaderInfo;
 
 typedef struct ProfRec {
@@ -439,6 +442,61 @@ static ProfShaderInfo g_prof_shaders[PROF_HT_SIZE];
 static uint64_t g_discard_shaders[ZPRE_HT_SIZE];
 static uint64_t g_zpre_skip_pipes[ZPRE_HT_SIZE];
 static uint64_t g_vt_amort_pipes[ZPRE_HT_SIZE];
+static uint64_t g_cvrs3_pipes[ZPRE_HT_SIZE];
+
+/* Packed Wave64 CVRS (mode=3) GPU scratch buffer + 1-thread prep compute pipeline (0 descriptor sets) */
+static VkBuffer g_cvrs_buf = VK_NULL_HANDLE;
+static VkDeviceMemory g_cvrs_mem = VK_NULL_HANDLE;
+static VkDeviceAddress g_cvrs_bda = 0;
+static VkDeviceAddress g_cvrs_meta_bda = 0;
+static VkPipelineLayout g_cvrs_prep_layout = VK_NULL_HANDLE;
+static VkPipeline g_cvrs_prep_pipe = VK_NULL_HANDLE;
+static PFN_vkCmdCopyBuffer g_cvrs_cmd_copy = NULL;
+static PFN_vkCmdPipelineBarrier g_cvrs_cmd_barrier = NULL;
+static PFN_vkCmdBindPipeline g_cvrs_cmd_bind = NULL;
+static PFN_vkCmdDispatch g_cvrs_cmd_disp = NULL;
+static PFN_vkCmdUpdateBuffer g_cvrs_cmd_upd = NULL;
+
+/* Clean-room 1-thread indirect dispatch packer (LocalSize 1x1x1, PhysicalStorageBuffer64, 0 descriptor sets).
+ * Reads n = buf[0] (offset 0), writes {(n+3)>>2, buf[1], buf[2], n} at offset 16..31.
+ * Placeholders: lo32 at word 109 (0x11223344), hi32 at word 113 (0x55667788). */
+static const uint32_t k_cvrs_prep_spv[273] = {
+    0x07230203u, 0x00010500u, 0x0008000bu, 0x00000035u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+    0x000014e3u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+    0x000014e4u, 0x00000001u, 0x0005000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060010u,
+    0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00050048u, 0x00000008u, 0x00000000u,
+    0x00000023u, 0x00000000u, 0x00050048u, 0x00000008u, 0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u,
+    0x00000008u, 0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x00000008u, 0x00000003u, 0x00000023u,
+    0x0000000cu, 0x00050048u, 0x00000008u, 0x00000004u, 0x00000023u, 0x00000010u, 0x00050048u, 0x00000008u,
+    0x00000005u, 0x00000023u, 0x00000014u, 0x00050048u, 0x00000008u, 0x00000006u, 0x00000023u, 0x00000018u,
+    0x00050048u, 0x00000008u, 0x00000007u, 0x00000023u, 0x0000001cu, 0x00030047u, 0x00000008u, 0x00000002u,
+    0x00040047u, 0x00000034u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+    0x00000002u, 0x00030027u, 0x00000006u, 0x000014e5u, 0x00040015u, 0x00000007u, 0x00000020u, 0x00000000u,
+    0x000a001eu, 0x00000008u, 0x00000007u, 0x00000007u, 0x00000007u, 0x00000007u, 0x00000007u, 0x00000007u,
+    0x00000007u, 0x00000007u, 0x00040020u, 0x00000006u, 0x000014e5u, 0x00000008u, 0x00040017u, 0x0000000bu,
+    0x00000007u, 0x00000002u, 0x0004002bu, 0x00000007u, 0x0000000cu, 0x11223344u, 0x0004002bu, 0x00000007u,
+    0x0000000du, 0x55667788u, 0x0005002cu, 0x0000000bu, 0x0000000eu, 0x0000000cu, 0x0000000du, 0x00040015u,
+    0x00000013u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000013u, 0x00000014u, 0x00000000u, 0x00040020u,
+    0x00000015u, 0x000014e5u, 0x00000007u, 0x0004002bu, 0x00000013u, 0x00000019u, 0x00000004u, 0x0004002bu,
+    0x00000007u, 0x0000001bu, 0x00000003u, 0x0004002bu, 0x00000007u, 0x0000001du, 0x00000002u, 0x0004002bu,
+    0x00000013u, 0x00000021u, 0x00000005u, 0x0004002bu, 0x00000013u, 0x00000023u, 0x00000001u, 0x0004002bu,
+    0x00000013u, 0x00000028u, 0x00000006u, 0x0004002bu, 0x00000013u, 0x0000002au, 0x00000002u, 0x0004002bu,
+    0x00000013u, 0x0000002fu, 0x00000007u, 0x00040017u, 0x00000032u, 0x00000007u, 0x00000003u, 0x0004002bu,
+    0x00000007u, 0x00000033u, 0x00000001u, 0x0006002cu, 0x00000032u, 0x00000034u, 0x00000033u, 0x00000033u,
+    0x00000033u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
+    0x0004007cu, 0x00000006u, 0x0000000fu, 0x0000000eu, 0x00050041u, 0x00000015u, 0x00000016u, 0x0000000fu,
+    0x00000014u, 0x0006003du, 0x00000007u, 0x00000017u, 0x00000016u, 0x00000002u, 0x00000004u, 0x00050080u,
+    0x00000007u, 0x0000001cu, 0x00000017u, 0x0000001bu, 0x000500c2u, 0x00000007u, 0x0000001eu, 0x0000001cu,
+    0x0000001du, 0x00050041u, 0x00000015u, 0x0000001fu, 0x0000000fu, 0x00000019u, 0x0005003eu, 0x0000001fu,
+    0x0000001eu, 0x00000002u, 0x00000004u, 0x00050041u, 0x00000015u, 0x00000024u, 0x0000000fu, 0x00000023u,
+    0x0006003du, 0x00000007u, 0x00000025u, 0x00000024u, 0x00000002u, 0x00000004u, 0x00050041u, 0x00000015u,
+    0x00000026u, 0x0000000fu, 0x00000021u, 0x0005003eu, 0x00000026u, 0x00000025u, 0x00000002u, 0x00000004u,
+    0x00050041u, 0x00000015u, 0x0000002bu, 0x0000000fu, 0x0000002au, 0x0006003du, 0x00000007u, 0x0000002cu,
+    0x0000002bu, 0x00000002u, 0x00000004u, 0x00050041u, 0x00000015u, 0x0000002du, 0x0000000fu, 0x00000028u,
+    0x0005003eu, 0x0000002du, 0x0000002cu, 0x00000002u, 0x00000004u, 0x00050041u, 0x00000015u, 0x00000031u,
+    0x0000000fu, 0x0000002fu, 0x0005003eu, 0x00000031u, 0x00000017u, 0x00000002u, 0x00000004u, 0x000100fdu,
+    0x00010038u,
+};
 
 static VkDevice g_prof_dev = VK_NULL_HANDLE;
 static VkQueryPool g_prof_pool = VK_NULL_HANDLE;
@@ -458,6 +516,115 @@ static pthread_mutex_t g_prof_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t g_pf_rp = 0, g_pf_drp = 0, g_pf_draw = 0, g_pf_drawidx = 0;
 static uint64_t g_pf_drawind = 0, g_pf_disp = 0, g_pf_dispi = 0, g_pf_bar = 0;
+static uint64_t g_pf_zpre_skip = 0, g_pf_zpre_kept = 0;
+static uint32_t g_stat_zp_skip = 0, g_stat_zp_disc = 0, g_stat_zp_cull0 = 0;
+static uint32_t g_stat_gb_eq_nodisc = 0, g_stat_gb_eq_disc = 0, g_stat_gb_eq_cull0 = 0, g_stat_gb_w1 = 0;
+static int g_cvrs_mode = -1;     /* BG3_CVRS: 0=off, 1=2x1, 2=2x2, 3=Wave64 4-tile packed 2x2 (Android default=3) */
+static int g_fast_dither = -1;   /* BG3_FAST_DITHER: 0=off, 1=clean-room zero-shared-mem 2-tap dither resolve (Android default=1) */
+static uint32_t g_cvrs_patched = 0;
+static uint32_t g_dither_patched = 0;
+static int g_swapchain_mailbox = 0;
+
+static inline int vk_cvrs_mode(void) {
+    if (g_cvrs_mode < 0) {
+        const char *e = getenv("BG3_CVRS");
+#ifdef __ANDROID__
+        g_cvrs_mode = (e && e[0]) ? atoi(e) : 3;
+#else
+        g_cvrs_mode = (e && e[0]) ? atoi(e) : 0;
+#endif
+    }
+    return g_cvrs_mode;
+}
+
+static inline int vk_fast_dither_enabled(void) {
+    if (g_fast_dither < 0) {
+        const char *e = getenv("BG3_FAST_DITHER");
+#ifdef __ANDROID__
+        g_fast_dither = (e && e[0]) ? atoi(e) : 1;
+#else
+        g_fast_dither = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return g_fast_dither;
+}
+
+/* Clean-room zero-shared-memory 2-tap horizontal dither-resolve compute shader (LocalSize 16x16x1).
+ * Matches descriptor interface: Set 0 Binding 4 ViewportUBO (vp_min@24, vp_max@32),
+ * Set 1 Binding 0 texture2D src_color, Binding 1 utexture2D src_flags, Binding 2 image2D rgba32f dst_color. */
+static const uint32_t k_fast_dither_spv[565] = {
+    0x07230203u, 0x00010300u, 0x0008000bu, 0x0000008au, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00060010u, 0x00000004u,
+    0x00000011u, 0x00000010u, 0x00000010u, 0x00000001u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000001cu,
+    0x00050048u, 0x00000011u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000011u, 0x00000001u,
+    0x00000023u, 0x00000008u, 0x00050048u, 0x00000011u, 0x00000002u, 0x00000023u, 0x00000010u, 0x00050048u,
+    0x00000011u, 0x00000003u, 0x00000023u, 0x00000018u, 0x00050048u, 0x00000011u, 0x00000004u, 0x00000023u,
+    0x00000020u, 0x00030047u, 0x00000011u, 0x00000002u, 0x00040047u, 0x00000013u, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x00000013u, 0x00000021u, 0x00000004u, 0x00040047u, 0x0000003bu, 0x00000022u, 0x00000001u,
+    0x00040047u, 0x0000003bu, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000043u, 0x00000022u, 0x00000001u,
+    0x00040047u, 0x00000043u, 0x00000021u, 0x00000001u, 0x00040047u, 0x00000073u, 0x00000022u, 0x00000001u,
+    0x00040047u, 0x00000073u, 0x00000021u, 0x00000002u, 0x00030047u, 0x00000073u, 0x00000019u, 0x00040047u,
+    0x00000078u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+    0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u,
+    0x00040017u, 0x0000000au, 0x00000006u, 0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au,
+    0x0004003bu, 0x0000000bu, 0x0000000cu, 0x00000001u, 0x00030016u, 0x0000000fu, 0x00000020u, 0x00040017u,
+    0x00000010u, 0x0000000fu, 0x00000002u, 0x0007001eu, 0x00000011u, 0x00000010u, 0x00000010u, 0x00000007u,
+    0x00000007u, 0x00000007u, 0x00040020u, 0x00000012u, 0x00000002u, 0x00000011u, 0x0004003bu, 0x00000012u,
+    0x00000013u, 0x00000002u, 0x00040015u, 0x00000014u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000014u,
+    0x00000015u, 0x00000003u, 0x00040020u, 0x00000016u, 0x00000002u, 0x00000007u, 0x00020014u, 0x0000001au,
+    0x0004002bu, 0x00000006u, 0x0000001bu, 0x00000000u, 0x0004002bu, 0x00000014u, 0x0000001fu, 0x00000004u,
+    0x00040020u, 0x00000020u, 0x00000002u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000027u, 0x00000001u,
+    0x00040017u, 0x00000031u, 0x00000014u, 0x00000002u, 0x00040017u, 0x00000036u, 0x0000000fu, 0x00000004u,
+    0x00090019u, 0x00000039u, 0x0000000fu, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
+    0x00000000u, 0x00040020u, 0x0000003au, 0x00000000u, 0x00000039u, 0x0004003bu, 0x0000003au, 0x0000003bu,
+    0x00000000u, 0x0004002bu, 0x00000014u, 0x0000003eu, 0x00000000u, 0x00090019u, 0x00000041u, 0x00000006u,
+    0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00040020u, 0x00000042u,
+    0x00000000u, 0x00000041u, 0x0004003bu, 0x00000042u, 0x00000043u, 0x00000000u, 0x00040017u, 0x00000046u,
+    0x00000006u, 0x00000004u, 0x0004002bu, 0x00000006u, 0x0000004au, 0x00000004u, 0x00040017u, 0x00000061u,
+    0x0000000fu, 0x00000003u, 0x0004002bu, 0x0000000fu, 0x00000067u, 0x3f000000u, 0x00090019u, 0x00000071u,
+    0x0000000fu, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000001u, 0x00040020u,
+    0x00000072u, 0x00000000u, 0x00000071u, 0x0004003bu, 0x00000072u, 0x00000073u, 0x00000000u, 0x0004002bu,
+    0x00000006u, 0x00000077u, 0x00000010u, 0x0006002cu, 0x0000000au, 0x00000078u, 0x00000077u, 0x00000077u,
+    0x00000027u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
+    0x000300f7u, 0x00000079u, 0x00000000u, 0x000300fbu, 0x0000001bu, 0x0000007au, 0x000200f8u, 0x0000007au,
+    0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x0007004fu, 0x00000007u, 0x0000000eu, 0x0000000du,
+    0x0000000du, 0x00000000u, 0x00000001u, 0x00050041u, 0x00000016u, 0x00000017u, 0x00000013u, 0x00000015u,
+    0x0004003du, 0x00000007u, 0x00000018u, 0x00000017u, 0x00050080u, 0x00000007u, 0x00000019u, 0x0000000eu,
+    0x00000018u, 0x00050051u, 0x00000006u, 0x0000001eu, 0x00000019u, 0x00000000u, 0x00060041u, 0x00000020u,
+    0x00000021u, 0x00000013u, 0x0000001fu, 0x0000001bu, 0x0004003du, 0x00000006u, 0x00000022u, 0x00000021u,
+    0x000500acu, 0x0000001au, 0x00000023u, 0x0000001eu, 0x00000022u, 0x000400a8u, 0x0000001au, 0x00000024u,
+    0x00000023u, 0x000300f7u, 0x00000026u, 0x00000000u, 0x000400fau, 0x00000024u, 0x00000025u, 0x00000026u,
+    0x000200f8u, 0x00000025u, 0x00050051u, 0x00000006u, 0x00000029u, 0x00000019u, 0x00000001u, 0x00060041u,
+    0x00000020u, 0x0000002au, 0x00000013u, 0x0000001fu, 0x00000027u, 0x0004003du, 0x00000006u, 0x0000002bu,
+    0x0000002au, 0x000500acu, 0x0000001au, 0x0000002cu, 0x00000029u, 0x0000002bu, 0x000200f9u, 0x00000026u,
+    0x000200f8u, 0x00000026u, 0x000700f5u, 0x0000001au, 0x0000002du, 0x00000023u, 0x0000007au, 0x0000002cu,
+    0x00000025u, 0x000300f7u, 0x0000002fu, 0x00000000u, 0x000400fau, 0x0000002du, 0x0000002eu, 0x0000002fu,
+    0x000200f8u, 0x0000002eu, 0x000200f9u, 0x00000079u, 0x000200f8u, 0x0000002fu, 0x0004007cu, 0x00000031u,
+    0x00000035u, 0x00000019u, 0x0004003du, 0x00000039u, 0x0000003cu, 0x0000003bu, 0x0007005fu, 0x00000036u,
+    0x0000003fu, 0x0000003cu, 0x00000035u, 0x00000002u, 0x0000003eu, 0x0004003du, 0x00000041u, 0x00000044u,
+    0x00000043u, 0x0007005fu, 0x00000046u, 0x00000047u, 0x00000044u, 0x00000035u, 0x00000002u, 0x0000003eu,
+    0x00050051u, 0x00000006u, 0x00000048u, 0x00000047u, 0x00000001u, 0x000500c2u, 0x00000006u, 0x0000004bu,
+    0x00000048u, 0x0000004au, 0x000500c7u, 0x00000006u, 0x0000004cu, 0x0000004bu, 0x00000027u, 0x000500aau,
+    0x0000001au, 0x0000004du, 0x0000004cu, 0x0000001bu, 0x000300f7u, 0x0000004fu, 0x00000000u, 0x000400fau,
+    0x0000004du, 0x0000004eu, 0x0000004fu, 0x000200f8u, 0x0000004eu, 0x000500c6u, 0x00000006u, 0x00000053u,
+    0x0000001eu, 0x00000027u, 0x00060041u, 0x00000020u, 0x00000054u, 0x00000013u, 0x00000015u, 0x0000001bu,
+    0x0004003du, 0x00000006u, 0x00000055u, 0x00000054u, 0x0008000cu, 0x00000006u, 0x00000058u, 0x00000001u,
+    0x0000002cu, 0x00000053u, 0x00000055u, 0x00000022u, 0x00050051u, 0x00000006u, 0x0000005au, 0x00000019u,
+    0x00000001u, 0x00050050u, 0x00000007u, 0x0000005bu, 0x00000058u, 0x0000005au, 0x0004007cu, 0x00000031u,
+    0x0000005fu, 0x0000005bu, 0x0007005fu, 0x00000036u, 0x00000060u, 0x0000003cu, 0x0000005fu, 0x00000002u,
+    0x0000003eu, 0x0008004fu, 0x00000061u, 0x00000063u, 0x0000003fu, 0x0000003fu, 0x00000000u, 0x00000001u,
+    0x00000002u, 0x0008004fu, 0x00000061u, 0x00000065u, 0x00000060u, 0x00000060u, 0x00000000u, 0x00000001u,
+    0x00000002u, 0x00050081u, 0x00000061u, 0x00000066u, 0x00000063u, 0x00000065u, 0x0005008eu, 0x00000061u,
+    0x00000068u, 0x00000066u, 0x00000067u, 0x00050051u, 0x0000000fu, 0x0000006bu, 0x00000068u, 0x00000000u,
+    0x00060052u, 0x00000036u, 0x00000084u, 0x0000006bu, 0x0000003fu, 0x00000000u, 0x00050051u, 0x0000000fu,
+    0x0000006du, 0x00000068u, 0x00000001u, 0x00060052u, 0x00000036u, 0x00000086u, 0x0000006du, 0x00000084u,
+    0x00000001u, 0x00050051u, 0x0000000fu, 0x00000070u, 0x00000068u, 0x00000002u, 0x00060052u, 0x00000036u,
+    0x00000088u, 0x00000070u, 0x00000086u, 0x00000002u, 0x000200f9u, 0x0000004fu, 0x000200f8u, 0x0000004fu,
+    0x000700f5u, 0x00000036u, 0x00000089u, 0x0000003fu, 0x0000002fu, 0x00000088u, 0x0000004eu, 0x0004003du,
+    0x00000071u, 0x00000074u, 0x00000073u, 0x00040063u, 0x00000074u, 0x00000035u, 0x00000089u, 0x000200f9u,
+    0x00000079u, 0x000200f8u, 0x00000079u, 0x000100fdu, 0x00010038u,
+};
 
 static int g_half_fog = -1;     /* BG3_HALF_FOG: 0=off, 1=run 3D fog froxels (20x12x32, 7x4x12) every 2nd frame */
 static int g_no_zpre = -1;      /* BG3_NO_ZPRE: 0=off, 1=skip redundant Depth Prepass on Adreno LRZ */
@@ -495,7 +662,7 @@ static inline int vk_no_zpre_enabled(void) {
     if (g_no_zpre < 0) {
         const char *e = getenv("BG3_NO_ZPRE");
 #ifdef __ANDROID__
-        g_no_zpre = (e && e[0]) ? atoi(e) : 1;
+        g_no_zpre = (e && e[0]) ? atoi(e) : 2;
 #else
         g_no_zpre = (e && e[0] == '1') ? 1 : 0;
 #endif
@@ -506,11 +673,7 @@ static inline int vk_no_zpre_enabled(void) {
 static inline int vk_vt_amort_enabled(void) {
     if (g_vt_amort < 0) {
         const char *e = getenv("BG3_VT_AMORT");
-#ifdef __ANDROID__
-        g_vt_amort = (e && e[0]) ? atoi(e) : 1;
-#else
-        g_vt_amort = (e && e[0] == '1') ? 1 : 0;
-#endif
+        g_vt_amort = (e && e[0]) ? atoi(e) : 0;
     }
     return g_vt_amort;
 }
@@ -558,7 +721,7 @@ static inline int vk_shad_mode(void) {
     if (g_shad_mode < 0) {
         const char *e = getenv("BG3_SHAD");
 #ifdef __ANDROID__
-        g_shad_mode = (e && e[0]) ? atoi(e) : 2;
+        g_shad_mode = (e && e[0]) ? atoi(e) : 3;
 #else
         g_shad_mode = (e && e[0]) ? atoi(e) : 0;
 #endif
@@ -588,7 +751,8 @@ static inline int vk_ubwc_enabled(void) {
 
 static inline int vk_hooks_active(void) {
     return vk_prof_enabled() || vk_vrs_mode() > 0 || vk_shad_mode() > 0 ||
-           vk_skip_vel_enabled() || vk_no_zpre_enabled() || vk_ubwc_enabled();
+           vk_skip_vel_enabled() || vk_no_zpre_enabled() || vk_ubwc_enabled() ||
+           vk_cvrs_mode() >= 3;
 }
 
 static inline uint32_t prof_hash(uint64_t h);
@@ -644,21 +808,251 @@ static int prof_lookup_shader(uint64_t h, ProfShaderInfo *out) {
     return ok;
 }
 
+static uint32_t *vk_rewrite_cvrs_spv(const uint32_t *words, uint32_t nwords, int mode,
+                                     uint64_t meta_bda, uint32_t *out_nwords, int *out_packed) {
+    if (out_packed) *out_packed = 0;
+    if (!words || nwords < 20 || words[0] != 0x07230203u || mode <= 0) return NULL;
+    int packed = (mode >= 3 && meta_bda != 0);
+    uint32_t bound = words[3];
+    uint32_t u32_ty = 0, v2u_ty = 0, v3u_ty = 0, bool_ty = 0;
+    uint32_t c0 = 0, c1 = 0, c2 = 0, c4 = 0, c15 = 0;
+    uint32_t lii_var = 0, wg_var = 0;
+    uint32_t first_fn = 0, first_type = 0, ext_pos = 0;
+    int has_wg_var = 0, has_wgsize_builtin = 0;
+    for (uint32_t pos = 5; pos < nwords; ) {
+        uint32_t w = words[pos], wc = w >> 16, op = w & 0xffffu;
+        if (wc == 0 || pos + wc > nwords) return NULL;
+        if (op == 11 && ext_pos == 0) ext_pos = pos;
+        if (op == 71 && wc >= 4 && words[pos + 2] == 11) {
+            if (words[pos + 3] == 29) lii_var = words[pos + 1]; /* BuiltIn LocalInvocationIndex */
+            else if (words[pos + 3] == 26) wg_var = words[pos + 1]; /* BuiltIn WorkgroupId */
+            else if (words[pos + 3] == 25) has_wgsize_builtin = 1; /* BuiltIn WorkgroupSize */
+        } else if (op == 20 && wc == 2) {
+            bool_ty = words[pos + 1];
+        } else if (op == 21 && wc == 4 && words[pos + 2] == 32 && words[pos + 3] == 0) {
+            u32_ty = words[pos + 1];
+        } else if (op == 23 && wc == 4 && u32_ty && words[pos + 2] == u32_ty) {
+            if (words[pos + 3] == 2) v2u_ty = words[pos + 1];
+            else if (words[pos + 3] == 3) v3u_ty = words[pos + 1];
+        } else if (op == 43 && wc == 4 && u32_ty && words[pos + 1] == u32_ty) {
+            uint32_t cv = words[pos + 3];
+            if (cv == 0) c0 = words[pos + 2];
+            else if (cv == 1) c1 = words[pos + 2];
+            else if (cv == 2) c2 = words[pos + 2];
+            else if (cv == 4) c4 = words[pos + 2];
+            else if (cv == 15) c15 = words[pos + 2];
+        } else if (op == 59 && wc >= 4 && words[pos + 3] == 4) {
+            has_wg_var = 1; /* Workgroup storage class */
+        } else if (op == 54 && first_fn == 0) {
+            first_fn = pos;
+        }
+        if (first_type == 0 && op >= 19 && op <= 33) {
+            first_type = pos;
+        }
+        pos += wc;
+    }
+    if (has_wg_var || has_wgsize_builtin || !u32_ty || !v2u_ty || !lii_var || !first_fn) return NULL;
+    if (packed && (!v3u_ty || !bool_ty || !wg_var || !first_type || !ext_pos)) packed = 0;
+
+    uint32_t cap = nwords + 256;
+    uint32_t *out = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    if (!out) return NULL;
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < 5; i++) out[o++] = words[i];
+
+    int need_c0 = (c0 == 0), need_c1 = (c1 == 0), need_c2 = (mode >= 2 && c2 == 0);
+    int need_c4 = (packed && c4 == 0), need_c15 = (packed && c15 == 0);
+    if (need_c0) c0 = bound++;
+    if (need_c1) c1 = bound++;
+    if (need_c2) c2 = bound++;
+    if (need_c4) c4 = bound++;
+    if (need_c15) c15 = bound++;
+    uint32_t id_10 = bound++;
+    uint32_t id_01 = (mode >= 2) ? bound++ : 0;
+    uint32_t id_11 = (mode >= 2) ? bound++ : 0;
+    uint32_t id_bda_lo = 0, id_bda_hi = 0, id_bda_v2 = 0;
+    uint32_t id_meta_st = 0, id_ptr_meta = 0, id_ptr_u32 = 0;
+    uint32_t id_sub_tile = 0, id_tile_idx = 0;
+    if (packed) {
+        id_bda_lo = bound++;
+        id_bda_hi = bound++;
+        id_bda_v2 = bound++;
+        id_meta_st = bound++;
+        id_ptr_meta = bound++;
+        id_ptr_u32 = bound++;
+        id_sub_tile = bound++;
+        id_tile_idx = bound++;
+    }
+    static const uint32_t k_psb_ext_words[8] = {
+        0x5f565053u, 0x5f52484bu, 0x73796870u, 0x6c616369u,
+        0x6f74735fu, 0x65676172u, 0x6675625fu, 0x00726566u
+    }; /* "SPV_KHR_physical_storage_buffer\0" */
+
+    int shifted = 0, wg_patched = 0, writes = 0, ls_patched = 0;
+    int cap_done = 0, oob_done = 0;
+    uint32_t seen_merge = 0, seen_switch = 0;
+    for (uint32_t pos = 5; pos < nwords; ) {
+        if (o + 128 >= cap) {
+            cap = cap * 2;
+            uint32_t *tmp = (uint32_t *)realloc(out, (size_t)cap * sizeof(uint32_t));
+            if (!tmp) { free(out); return NULL; }
+            out = tmp;
+        }
+        uint32_t w = words[pos], wc = w >> 16, op = w & 0xffffu;
+        if (packed && !cap_done && op != 17) {
+            out[o++] = (2u << 16) | 17u;
+            out[o++] = 5347u; /* PhysicalStorageBufferAddresses */
+            cap_done = 1;
+        }
+        if (packed && pos == ext_pos) {
+            out[o++] = (9u << 16) | 10u; /* OpExtension */
+            for (int k = 0; k < 8; k++) out[o++] = k_psb_ext_words[k];
+        }
+        if (packed && pos == first_type) {
+            out[o++] = (5u << 16) | 72u; out[o++] = id_meta_st; out[o++] = 0u; out[o++] = 35u; out[o++] = 0u;
+            out[o++] = (3u << 16) | 71u; out[o++] = id_meta_st; out[o++] = 2u;
+        }
+        if (pos == first_fn) {
+            if (need_c0) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = c0; out[o++] = 0u; }
+            if (need_c1) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = c1; out[o++] = 1u; }
+            if (need_c2) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = c2; out[o++] = 2u; }
+            if (need_c4) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = c4; out[o++] = 4u; }
+            if (need_c15) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = c15; out[o++] = 15u; }
+            out[o++] = (5u << 16) | 44u; out[o++] = v2u_ty; out[o++] = id_10; out[o++] = c1; out[o++] = c0;
+            if (mode >= 2) {
+                out[o++] = (5u << 16) | 44u; out[o++] = v2u_ty; out[o++] = id_01; out[o++] = c0; out[o++] = c1;
+                out[o++] = (5u << 16) | 44u; out[o++] = v2u_ty; out[o++] = id_11; out[o++] = c1; out[o++] = c1;
+            }
+            if (packed) {
+                out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = id_bda_lo; out[o++] = (uint32_t)(meta_bda & 0xffffffffu);
+                out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = id_bda_hi; out[o++] = (uint32_t)(meta_bda >> 32);
+                out[o++] = (5u << 16) | 44u; out[o++] = v2u_ty; out[o++] = id_bda_v2; out[o++] = id_bda_lo; out[o++] = id_bda_hi;
+                out[o++] = (3u << 16) | 30u; out[o++] = id_meta_st; out[o++] = u32_ty;
+                out[o++] = (4u << 16) | 32u; out[o++] = id_ptr_meta; out[o++] = 5349u; out[o++] = id_meta_st;
+                out[o++] = (4u << 16) | 32u; out[o++] = id_ptr_u32; out[o++] = 5349u; out[o++] = u32_ty;
+            }
+        }
+        if (o + wc * 5 + 96 >= cap) {
+            cap = (cap + wc * 5 + 128) * 2;
+            uint32_t *tmp = (uint32_t *)realloc(out, (size_t)cap * sizeof(uint32_t));
+            if (!tmp) { free(out); return NULL; }
+            out = tmp;
+        }
+        if (packed && op == 14 && wc == 3 && words[pos + 1] == 0) {
+            out[o++] = words[pos];
+            out[o++] = 5348u; /* PhysicalStorageBuffer64 */
+            out[o++] = words[pos + 2];
+        } else if (op == 16 && wc == 6 && words[pos + 2] == 17 &&
+                   words[pos + 3] == 8 && words[pos + 4] == 8 && words[pos + 5] == 1) {
+            out[o++] = words[pos];
+            out[o++] = words[pos + 1];
+            out[o++] = words[pos + 2];
+            out[o++] = packed ? 8u : 4u;
+            out[o++] = packed ? 8u : ((mode >= 2) ? 4u : 8u);
+            out[o++] = 1u;
+            ls_patched = 1;
+        } else if (op == 61 && wc >= 4 && words[pos + 1] == u32_ty && words[pos + 3] == lii_var) {
+            uint32_t orig_id = words[pos + 2];
+            uint32_t fresh_id = bound++;
+            out[o++] = words[pos];
+            out[o++] = u32_ty;
+            out[o++] = fresh_id;
+            for (uint32_t k = 3; k < wc; k++) out[o++] = words[pos + k];
+            if (packed) {
+                uint32_t m15_id = bound++;
+                out[o++] = (5u << 16) | 194u; out[o++] = u32_ty; out[o++] = id_sub_tile; out[o++] = fresh_id; out[o++] = c4;
+                out[o++] = (5u << 16) | 199u; out[o++] = u32_ty; out[o++] = m15_id; out[o++] = fresh_id; out[o++] = c15;
+                out[o++] = (5u << 16) | 196u; out[o++] = u32_ty; out[o++] = orig_id; out[o++] = m15_id; out[o++] = c2;
+            } else {
+                out[o++] = (5u << 16) | 196u; /* OpShiftLeftLogical */
+                out[o++] = u32_ty;
+                out[o++] = orig_id;
+                out[o++] = fresh_id;
+                out[o++] = (mode >= 2) ? c2 : c1;
+            }
+            shifted++;
+        } else if (packed && op == 61 && wc >= 4 && words[pos + 1] == v3u_ty && words[pos + 3] == wg_var && shifted == 1) {
+            uint32_t orig_wg = words[pos + 2];
+            uint32_t raw_wg = bound++, wgx = bound++, wgx4 = bound++;
+            out[o++] = words[pos];
+            out[o++] = v3u_ty;
+            out[o++] = raw_wg;
+            for (uint32_t k = 3; k < wc; k++) out[o++] = words[pos + k];
+            out[o++] = (5u << 16) | 81u; out[o++] = u32_ty; out[o++] = wgx; out[o++] = raw_wg; out[o++] = 0u;
+            out[o++] = (5u << 16) | 196u; out[o++] = u32_ty; out[o++] = wgx4; out[o++] = wgx; out[o++] = c2;
+            out[o++] = (5u << 16) | 197u; out[o++] = u32_ty; out[o++] = id_tile_idx; out[o++] = wgx4; out[o++] = id_sub_tile;
+            out[o++] = (6u << 16) | 82u; out[o++] = v3u_ty; out[o++] = orig_wg; out[o++] = id_tile_idx; out[o++] = raw_wg; out[o++] = 0u;
+            wg_patched++;
+        } else if (packed && op == 247 && wc == 3 && shifted == 1 && wg_patched == 1 && !seen_merge) {
+            seen_merge = words[pos + 1];
+            for (uint32_t k = 0; k < wc; k++) out[o++] = words[pos + k];
+        } else if (packed && op == 251 && wc >= 3 && seen_merge && !seen_switch) {
+            seen_switch = words[pos + 2];
+            for (uint32_t k = 0; k < wc; k++) out[o++] = words[pos + k];
+        } else if (packed && op == 248 && wc == 2 && seen_switch && words[pos + 1] == seen_switch && !oob_done) {
+            for (uint32_t k = 0; k < wc; k++) out[o++] = words[pos + k];
+            uint32_t id_ptr = bound++, id_ep = bound++, id_nt = bound++;
+            uint32_t id_oob = bound++, id_ex = bound++, id_ct = bound++;
+            out[o++] = (4u << 16) | 124u; out[o++] = id_ptr_meta; out[o++] = id_ptr; out[o++] = id_bda_v2;
+            out[o++] = (5u << 16) | 65u; out[o++] = id_ptr_u32; out[o++] = id_ep; out[o++] = id_ptr; out[o++] = c0;
+            out[o++] = (6u << 16) | 61u; out[o++] = u32_ty; out[o++] = id_nt; out[o++] = id_ep; out[o++] = 2u; out[o++] = 4u;
+            out[o++] = (5u << 16) | 175u; out[o++] = bool_ty; out[o++] = id_oob; out[o++] = id_tile_idx; out[o++] = id_nt;
+            out[o++] = (3u << 16) | 247u; out[o++] = id_ct; out[o++] = 0u;
+            out[o++] = (4u << 16) | 250u; out[o++] = id_oob; out[o++] = id_ex; out[o++] = id_ct;
+            out[o++] = (2u << 16) | 248u; out[o++] = id_ex;
+            out[o++] = (2u << 16) | 249u; out[o++] = seen_merge;
+            out[o++] = (2u << 16) | 248u; out[o++] = id_ct;
+            oob_done = 1;
+        } else if (op == 99 && wc >= 4) {
+            for (uint32_t k = 0; k < wc; k++) out[o++] = words[pos + k];
+            uint32_t coord = words[pos + 2];
+            uint32_t offsets[3] = { id_10, id_01, id_11 };
+            int n_ext = (mode >= 2) ? 3 : 1;
+            for (int e = 0; e < n_ext; e++) {
+                uint32_t cid = bound++;
+                out[o++] = (5u << 16) | 128u; /* OpIAdd */
+                out[o++] = v2u_ty;
+                out[o++] = cid;
+                out[o++] = coord;
+                out[o++] = offsets[e];
+                out[o++] = words[pos];
+                out[o++] = words[pos + 1];
+                out[o++] = cid;
+                for (uint32_t k = 3; k < wc; k++) out[o++] = words[pos + k];
+            }
+            writes++;
+        } else {
+            for (uint32_t k = 0; k < wc; k++) out[o++] = words[pos + k];
+        }
+        pos += wc;
+    }
+    if (!ls_patched || shifted != 1 || writes < 1 || writes > 4 || (packed && (wg_patched != 1 || !oob_done))) {
+        free(out);
+        if (packed) {
+            return vk_rewrite_cvrs_spv(words, nwords, 2, 0, out_nwords, out_packed);
+        }
+        return NULL;
+    }
+    out[3] = bound;
+    *out_nwords = o;
+    if (out_packed) *out_packed = packed;
+    return out;
+}
+
 static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
     PFN_vkCreateShaderModule fn = (PFN_vkCreateShaderModule)ctx;
     VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
     const VkShaderModuleCreateInfo *in = (const VkShaderModuleCreateInfo *)(uintptr_t)SYSV_ARG1(c);
     const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
     VkShaderModule *out = (VkShaderModule *)(uintptr_t)SYSV_ARG3(c);
-    VkResult r = fn(dev, in, al, out);
-    if (r != VK_SUCCESS || !in || !in->pCode || in->codeSize < 20 || (in->codeSize & 3) != 0 || !out || !*out) {
-        return sysv_ret(c, (uint64_t)(int64_t)r);
+    if (!in || !in->pCode || in->codeSize < 20 || (in->codeSize & 3) != 0 || !out) {
+        return sysv_ret(c, (uint64_t)(int64_t)fn(dev, in, al, out));
     }
 
     const uint32_t *words = in->pCode;
     uint32_t nwords = (uint32_t)(in->codeSize >> 2);
     if (words[0] != 0x07230203u) {
-        return sysv_ret(c, (uint64_t)(int64_t)r);
+        return sysv_ret(c, (uint64_t)(int64_t)fn(dev, in, al, out));
     }
     ProfShaderInfo si;
     memset(&si, 0, sizeof(si));
@@ -666,6 +1060,8 @@ static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
     si.bytes = (uint32_t)in->codeSize;
     int in_fn = 0;
     int has_discard = 0;
+    int wg_vars = 0;
+    int has_barrier = 0;
 
     for (uint32_t pos = 5; pos < nwords; ) {
         uint32_t w = words[pos];
@@ -678,6 +1074,8 @@ static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
             si.wg_x = words[pos + 3];
             si.wg_y = words[pos + 4];
             si.wg_z = words[pos + 5];
+        } else if (op == 59 && wc >= 4 && words[pos + 3] == 4) {
+            wg_vars++;
         } else if (op == 54) {
             in_fn = 1;
         } else if (in_fn) {
@@ -691,6 +1089,9 @@ static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
                 case 99:
                     si.imgw++;
                     break;
+                case 224: /* OpControlBarrier */
+                    has_barrier = 1;
+                    break;
                 case 252: /* OpKill */
                 case 238: /* OpDemoteToHelperInvocation */
                     has_discard = 1;
@@ -702,7 +1103,52 @@ static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
         pos += wc;
     }
 
-    if (si.exec_model == 5 && (vk_prof_enabled() || vk_vt_amort_enabled())) {
+    VkShaderModuleCreateInfo mod_ci = *in;
+    const VkShaderModuleCreateInfo *use_ci = in;
+    uint32_t *rewritten = NULL;
+    if (si.exec_model == 5) {
+        if (vk_fast_dither_enabled() &&
+            si.wg_x == 16 && si.wg_y == 16 && si.wg_z == 1 &&
+            si.falu >= 4 && si.falu <= 16 && si.tex == 2 && si.imgw == 3 &&
+            wg_vars == 2 && has_barrier) {
+            mod_ci.codeSize = sizeof(k_fast_dither_spv);
+            mod_ci.pCode = k_fast_dither_spv;
+            use_ci = &mod_ci;
+            uint32_t dc = __atomic_add_fetch(&g_dither_patched, 1, __ATOMIC_RELAXED);
+            LOGI("VKOPT FAST_DITHER: replaced 16x16 dither resolve shader #%u (orig=%uB -> %zuB)",
+                 dc, si.bytes, sizeof(k_fast_dither_spv));
+        } else if (vk_cvrs_mode() > 0 &&
+                   si.wg_x == 8 && si.wg_y == 8 && si.wg_z == 1 &&
+                   si.falu >= 400 && si.tex >= 20 && si.imgw == 2 && wg_vars == 0) {
+            uint32_t nw = 0;
+            int is_packed = 0;
+            rewritten = vk_rewrite_cvrs_spv(words, nwords, vk_cvrs_mode(), g_cvrs_meta_bda, &nw, &is_packed);
+            if (rewritten) {
+                mod_ci.codeSize = (size_t)nw * sizeof(uint32_t);
+                mod_ci.pCode = rewritten;
+                use_ci = &mod_ci;
+                si.is_cvrs3 = (uint8_t)(is_packed ? 1 : 0);
+                uint32_t cc = __atomic_add_fetch(&g_cvrs_patched, 1, __ATOMIC_RELAXED);
+                if (cc <= 5 || (cc % 20) == 0) {
+                    LOGI("VKOPT CVRS(mode=%d,packed=%d): patched 8x8 deferred lighting shader #%u (falu=%u tex=%u)",
+                         vk_cvrs_mode(), is_packed, cc, si.falu, si.tex);
+                }
+            }
+        }
+    }
+
+    VkResult r = fn(dev, use_ci, al, out);
+    if (r != VK_SUCCESS && use_ci != in) {
+        LOGW("VKOPT shader rewrite failed (VkResult=%d), falling back to original", (int)r);
+        si.is_cvrs3 = 0;
+        r = fn(dev, in, al, out);
+    }
+    free(rewritten);
+    if (r != VK_SUCCESS || !*out) {
+        return sysv_ret(c, (uint64_t)(int64_t)r);
+    }
+
+    if (si.exec_model == 5 && (vk_prof_enabled() || vk_vt_amort_enabled() || si.is_cvrs3)) {
         si.handle = (uint64_t)(uintptr_t)*out;
         prof_store_shader(&si);
     }
@@ -725,6 +1171,9 @@ static int32_t vk_opt_CreateComputePipelines(SeCpu *c, void *ctx) {
         for (uint32_t i = 0; i < count; i++) {
             ProfShaderInfo si;
             if (prof_lookup_shader((uint64_t)(uintptr_t)in[i].stage.module, &si)) {
+                if (si.is_cvrs3) {
+                    zpre_set_insert(g_cvrs3_pipes, (uint64_t)(uintptr_t)out[i]);
+                }
                 if (vk_vt_amort_enabled() && si.tex >= 200 && si.imgw == 0) {
                     zpre_set_insert(g_vt_amort_pipes, (uint64_t)(uintptr_t)out[i]);
                 }
@@ -906,7 +1355,7 @@ static void prof_finish_and_dump(void) {
         while (j >= 0 && aggs[j].ms < key.ms) { aggs[j + 1] = aggs[j]; j--; }
         aggs[j + 1] = key;
     }
-    LOGI("VKPROF === FRAME GPU BREAKDOWN: sum=%.2fms valid=%u/%u rp=%llu drp=%llu draw=%llu drawIdx=%llu drawInd=%llu disp=%llu dispi=%llu bar=%llu ===",
+    LOGI("VKPROF === FRAME GPU BREAKDOWN: sum=%.2fms valid=%u/%u rp=%llu drp=%llu draw=%llu drawIdx=%llu drawInd=%llu disp=%llu dispi=%llu bar=%llu zskip=%llu zkept=%llu ===",
          total_ms, valid, nrec,
          (unsigned long long)__atomic_exchange_n(&g_pf_rp, 0, __ATOMIC_RELAXED),
          (unsigned long long)__atomic_exchange_n(&g_pf_drp, 0, __ATOMIC_RELAXED),
@@ -915,7 +1364,12 @@ static void prof_finish_and_dump(void) {
          (unsigned long long)__atomic_exchange_n(&g_pf_drawind, 0, __ATOMIC_RELAXED),
          (unsigned long long)__atomic_exchange_n(&g_pf_disp, 0, __ATOMIC_RELAXED),
          (unsigned long long)__atomic_exchange_n(&g_pf_dispi, 0, __ATOMIC_RELAXED),
-         (unsigned long long)__atomic_exchange_n(&g_pf_bar, 0, __ATOMIC_RELAXED));
+         (unsigned long long)__atomic_exchange_n(&g_pf_bar, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_zpre_skip, 0, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_exchange_n(&g_pf_zpre_kept, 0, __ATOMIC_RELAXED));
+    LOGI("VKPROF ZPRE_PIPES zp_skip=%u zp_disc=%u zp_cull0=%u | gb_eq_nodisc=%u gb_eq_disc=%u gb_eq_cull0=%u gb_w1=%u",
+         g_stat_zp_skip, g_stat_zp_disc, g_stat_zp_cull0,
+         g_stat_gb_eq_nodisc, g_stat_gb_eq_disc, g_stat_gb_eq_cull0, g_stat_gb_w1);
     int top = nagg < 25 ? nagg : 25;
     for (int i = 0; i < top; i++) {
         LOGI("VKPROF #%02d %6.2fms (%5.1f%%) n=%3u draws=%4u | %s",
@@ -1156,7 +1610,10 @@ static int32_t vk_opt_CreateGraphicsPipelines(SeCpu *c, void *ctx) {
                             ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_GREATER_OR_EQUAL;
                         __atomic_store_n(&g_zpre_cmp_op, op, __ATOMIC_RELAXED);
                     }
-                    if (no_zpre && !has_discard && cull != VK_CULL_MODE_NONE && zpre_skip_flags) {
+                    if (has_discard) __atomic_fetch_add(&g_stat_zp_disc, 1, __ATOMIC_RELAXED);
+                    else if (cull == VK_CULL_MODE_NONE) __atomic_fetch_add(&g_stat_zp_cull0, 1, __ATOMIC_RELAXED);
+                    else __atomic_fetch_add(&g_stat_zp_skip, 1, __ATOMIC_RELAXED);
+                    if (no_zpre && cull != VK_CULL_MODE_NONE && (no_zpre >= 2 || !has_discard) && zpre_skip_flags) {
                         zpre_skip_flags[i] = 1;
                     }
                     uint32_t lc = __atomic_fetch_add(&g_zpre_log_cnt, 1, __ATOMIC_RELAXED);
@@ -1171,7 +1628,14 @@ static int32_t vk_opt_CreateGraphicsPipelines(SeCpu *c, void *ctx) {
                         LOGI("VKOPT GBUF pipe: test=%u write=%u cmp=%d cull=%u disc=%d",
                              ds->depthTestEnable, ds->depthWriteEnable, (int)ds->depthCompareOp, (unsigned)cull, has_discard);
                     }
-                    if (no_zpre && !has_discard && cull != VK_CULL_MODE_NONE &&
+                    if (ds->depthWriteEnable) {
+                        __atomic_fetch_add(&g_stat_gb_w1, 1, __ATOMIC_RELAXED);
+                    } else if (ds->depthTestEnable && ds->depthCompareOp == VK_COMPARE_OP_EQUAL) {
+                        if (has_discard) __atomic_fetch_add(&g_stat_gb_eq_disc, 1, __ATOMIC_RELAXED);
+                        else if (cull == VK_CULL_MODE_NONE) __atomic_fetch_add(&g_stat_gb_eq_cull0, 1, __ATOMIC_RELAXED);
+                        else __atomic_fetch_add(&g_stat_gb_eq_nodisc, 1, __ATOMIC_RELAXED);
+                    }
+                    if (no_zpre && cull != VK_CULL_MODE_NONE && (no_zpre >= 2 || !has_discard) &&
                         ds->depthTestEnable && !ds->depthWriteEnable &&
                         (ds->depthCompareOp == VK_COMPARE_OP_EQUAL ||
                          ds->depthCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL ||
@@ -1214,14 +1678,18 @@ static int32_t vk_opt_CmdBindPipeline(SeCpu *c, void *ctx) {
     VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)SYSV_ARG0(c);
     VkPipelineBindPoint bp = (VkPipelineBindPoint)SYSV_ARG1(c);
     VkPipeline pipe = (VkPipeline)(uintptr_t)SYSV_ARG2(c);
-    if (bp == VK_PIPELINE_BIND_POINT_COMPUTE && (vk_prof_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled())) {
+    if (bp == VK_PIPELINE_BIND_POINT_COMPUTE && (vk_prof_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled() || vk_cvrs_mode() >= 3)) {
         ProfCBInfo *cbi = prof_find_cb((uint64_t)(uintptr_t)cb, 0);
         if (cbi) {
+            cbi->cur_cpipe_h = (uint64_t)(uintptr_t)pipe;
             if (vk_prof_enabled() || vk_cp_opt_active()) {
                 cbi->cur_cpipe = prof_get_cpipe_id((uint64_t)(uintptr_t)pipe);
             }
             if (vk_vt_amort_enabled()) {
                 cbi->is_vt_cpipe = (uint8_t)zpre_set_has(g_vt_amort_pipes, (uint64_t)(uintptr_t)pipe);
+            }
+            if (vk_cvrs_mode() >= 3) {
+                cbi->is_cvrs3_cpipe = (uint8_t)zpre_set_has(g_cvrs3_pipes, (uint64_t)(uintptr_t)pipe);
             }
         }
     } else if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && vk_no_zpre_enabled()) {
@@ -1260,10 +1728,15 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
                     if (k == 1 && (fidx & 1ULL) != 0) skip = 1;
                     else if (k == 2 && (fidx & 3ULL) != 1) skip = 1;
                     else if (k >= 3 && (fidx & 3ULL) != 3) skip = 1;
-                } else {
+                } else if (sm == 2) {
                     if (k == 1 && (fidx % 3ULL) != 0) skip = 1;
                     else if (k == 2 && (fidx % 3ULL) != 1) skip = 1;
                     else if (k >= 3 && (fidx % 3ULL) != 2) skip = 1;
+                } else {
+                    if (k == 0 && (fidx & 1ULL) != 0) skip = 1;
+                    else if (k == 1 && (fidx & 3ULL) != 1) skip = 1;
+                    else if (k == 2 && (fidx & 3ULL) != 3) skip = 1;
+                    else if (k >= 3 && (fidx & 7ULL) != 5) skip = 1;
                 }
                 if (skip) {
                     *bi_mod = *bi;
@@ -1274,7 +1747,8 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
                 }
             } else if (rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
                 uint32_t k = __atomic_fetch_add(&g_frame_shad_ls_idx, 1, __ATOMIC_RELAXED);
-                int skip = (sm >= 2) ? (((fidx + k) % 3ULL) != 0) : (((fidx + k) & 1ULL) != 0);
+                uint64_t mod = (sm >= 3) ? 4ULL : ((sm == 2) ? 3ULL : 2ULL);
+                int skip = (((fidx + k) % mod) != 0);
                 if (skip) {
                     if (cbi) cbi->skip_draws = 1;
                     return;
@@ -1284,7 +1758,8 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
                    rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && rpi->load_rp != 0) {
             /* Point-light shadow maps (128x128 / 256x256 / 512x512 D32_SFLOAT): stagger updates */
             uint32_t k = __atomic_fetch_add(&g_frame_shad_pt_idx, 1, __ATOMIC_RELAXED);
-            int skip = (sm >= 2) ? (((fidx + k) % 3ULL) != 0) : (((fidx + k) & 1ULL) != 0);
+            uint64_t mod = (sm >= 3) ? 4ULL : ((sm == 2) ? 3ULL : 2ULL);
+            int skip = (((fidx + k) % mod) != 0);
             if (skip) {
                 *bi_mod = *bi;
                 bi_mod->renderPass = (VkRenderPass)(uintptr_t)rpi->load_rp;
@@ -1314,19 +1789,28 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
     /* 3. Selective Hardware VRS on heavy 1080p color passes (keep Depth & UI at 1x1!) */
     int vrs = vk_vrs_mode();
     if (vrs > 0 && g_vrs_cmd && w >= 1280 && h >= 720) {
+        uint32_t vw = (vrs >= 4) ? 4 : 2;
         uint32_t vh = (vrs >= 2) ? 2 : 1;
+        uint32_t fx_w = (vrs == 3) ? 4 : 2;
+        uint32_t fx_h = (vrs == 3) ? 4 : vh;
+        uint32_t sm_w = (vrs >= 2) ? 4 : 2;
+        uint32_t sm_h = (vrs >= 2) ? 4 : vh;
         if (att_cnt >= 4 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
-            /* G-Buffer pass (6 attachments, 674 draws): huge ALU/bandwidth win, edges stay 1080p */
-            out_vrs->width = 2; out_vrs->height = vh;
+            /* G-Buffer & decal passes: huge ALU/bandwidth win, edges stay 1080p */
+            out_vrs->width = (att_cnt == 5) ? fx_w : vw;
+            out_vrs->height = (att_cnt == 5) ? fx_h : vh;
+        } else if (att_cnt == 2 && f0 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
+            /* Smooth sky/atmosphere pass: safe at 4x4 with zero visible blockiness */
+            out_vrs->width = sm_w; out_vrs->height = sm_h;
         } else if (att_cnt == 2 && f0 == VK_FORMAT_R16G16_SFLOAT && df == VK_FORMAT_D24_UNORM_S8_UINT) {
             /* Velocity pass */
             out_vrs->width = 2; out_vrs->height = 2;
         } else if (f0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
-            /* Transparents / particles / HDR post passes */
-            out_vrs->width = 2; out_vrs->height = vh;
+            /* Transparents / particles / HDR post passes (2x2 keeps fire/speculars crisp) */
+            out_vrs->width = fx_w; out_vrs->height = fx_h;
         } else if (vrs >= 2 && att_cnt == 1 && f0 == VK_FORMAT_R8_UNORM) {
-            /* Screen-space shadow/AO mask */
-            out_vrs->width = 2; out_vrs->height = 2;
+            /* Smooth screen-space shadow/AO mask: safe at 4x4 */
+            out_vrs->width = sm_w; out_vrs->height = sm_h;
         }
     }
 }
@@ -1532,8 +2016,10 @@ static int32_t vk_prof_CmdDispatch(SeCpu *c, void *ctx) {
         if (vk_half_fog_enabled() && ((gx == 20 && gy == 12 && gz == 32) || (gx == 7 && gy == 4 && gz == 12))) {
             if ((fidx & 1ULL) != 0) return sysv_ret_void(c);
         }
-        if (vk_vt_amort_enabled() && cbi && cbi->is_vt_cpipe && gx >= 80 && gy >= 45 && gz == 1) {
-            if ((fidx % 3ULL) != 0) return sysv_ret_void(c);
+        int vt_m = vk_vt_amort_enabled();
+        if (vt_m > 0 && cbi && cbi->is_vt_cpipe && gx >= 80 && gy >= 45 && gz == 1) {
+            uint64_t vt_per = (vt_m >= 2) ? (uint64_t)vt_m : 3ULL;
+            if ((fidx % vt_per) != 0) return sysv_ret_void(c);
         }
         if (cbi && cbi->cur_cpipe && vk_cp_opt_active()) {
             if (vk_cp_in_list(cbi->cur_cpipe, g_skip_cp, g_skip_cp_cnt)) return sysv_ret_void(c);
@@ -1555,7 +2041,22 @@ static int32_t vk_prof_CmdDispatch(SeCpu *c, void *ctx) {
             if (rec >= 0) g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
         }
     }
-    fn(cb, gx, gy, gz);
+    if (cbi && cbi->is_cvrs3_cpipe && g_cvrs_buf && g_cvrs_cmd_upd && g_cvrs_cmd_barrier) {
+        uint32_t meta_vals[4] = { (gx + 3u) >> 2u, gy, gz, gx };
+        VkMemoryBarrier mb1 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT };
+        g_cvrs_cmd_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 1, &mb1, 0, NULL, 0, NULL);
+        g_cvrs_cmd_upd(cb, g_cvrs_buf, 16, 16, meta_vals);
+        VkMemoryBarrier mb2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+        g_cvrs_cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &mb2, 0, NULL, 0, NULL);
+        fn(cb, (gx + 3u) >> 2u, gy, gz);
+    } else {
+        fn(cb, gx, gy, gz);
+    }
     if (rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
         g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
     }
@@ -1584,7 +2085,31 @@ static int32_t vk_prof_CmdDispatchIndirect(SeCpu *c, void *ctx) {
             if (rec >= 0) g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_pool, slot);
         }
     }
-    fn(cb, buf, off);
+    if (cbi && cbi->is_cvrs3_cpipe && cbi->cur_cpipe_h && g_cvrs_prep_pipe && g_cvrs_buf &&
+        g_cvrs_cmd_copy && g_cvrs_cmd_barrier && g_cvrs_cmd_bind && g_cvrs_cmd_disp) {
+        VkMemoryBarrier mb1 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };
+        g_cvrs_cmd_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
+        VkBufferCopy cp = { off, 0, 12 };
+        g_cvrs_cmd_copy(cb, buf, g_cvrs_buf, 1, &cp);
+        VkMemoryBarrier mb2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+        g_cvrs_cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &mb2, 0, NULL, 0, NULL);
+        g_cvrs_cmd_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_cvrs_prep_pipe);
+        g_cvrs_cmd_disp(cb, 1, 1, 1);
+        VkMemoryBarrier mb3 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT };
+        g_cvrs_cmd_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &mb3, 0, NULL, 0, NULL);
+        g_cvrs_cmd_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)cbi->cur_cpipe_h);
+        fn(cb, g_cvrs_buf, 16);
+    } else {
+        fn(cb, buf, off);
+    }
     if (rec >= 0 && g_prof_cmd_ts && g_prof_pool) {
         g_prof_cmd_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_pool, g_prof_recs[rec].slot + 1);
     }
@@ -1603,7 +2128,17 @@ static int32_t vk_prof_CmdDraw(SeCpu *c, void *ctx) {
 
 static int32_t vk_prof_CmdDrawIndexed(SeCpu *c, void *ctx) {
     ProfCBInfo *cbi = prof_find_cb(SYSV_ARG0(c), 0);
-    if (cbi && (cbi->skip_draws || (cbi->in_zpre_rp && cbi->skip_gpipe))) return sysv_ret_void(c);
+    if (cbi && cbi->skip_draws) return sysv_ret_void(c);
+    if (cbi && cbi->in_zpre_rp) {
+        if (cbi->skip_gpipe) {
+            if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+                __atomic_fetch_add(&g_pf_zpre_skip, 1, __ATOMIC_RELAXED);
+            }
+            return sysv_ret_void(c);
+        } else if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
+            __atomic_fetch_add(&g_pf_zpre_kept, 1, __ATOMIC_RELAXED);
+        }
+    }
     if (__atomic_load_n(&g_prof_state, __ATOMIC_ACQUIRE) == 1) {
         __atomic_fetch_add(&g_pf_drawidx, 1, __ATOMIC_RELAXED);
         if (cbi) cbi->cur_draws++;
@@ -1656,6 +2191,148 @@ static int32_t vk_custom_EnumerateDeviceExtensionProperties(SeCpu *c, void *ctx)
     }
 #endif
     return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_custom_CreateBuffer(SeCpu *c, void *ctx) {
+    PFN_vkCreateBuffer fn = (PFN_vkCreateBuffer)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkBufferCreateInfo *in = (const VkBufferCreateInfo *)(uintptr_t)SYSV_ARG1(c);
+    const VkAllocationCallbacks *al = (const VkAllocationCallbacks *)(uintptr_t)SYSV_ARG2(c);
+    VkBuffer *out = (VkBuffer *)(uintptr_t)SYSV_ARG3(c);
+    if (in && (in->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) &&
+        !(in->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        VkBufferCreateInfo bci = *in;
+        bci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        return sysv_ret(c, (uint64_t)(int64_t)fn(dev, &bci, al, out));
+    }
+    return sysv_ret(c, (uint64_t)(int64_t)fn(dev, in, al, out));
+}
+
+static void vk_init_cvrs3_device(VkPhysicalDevice pd, VkDevice dev) {
+    PFN_vkCreateBuffer cb_fn = (PFN_vkCreateBuffer)g_vk_gdpa(dev, "vkCreateBuffer");
+    PFN_vkGetBufferMemoryRequirements gmr_fn = (PFN_vkGetBufferMemoryRequirements)g_vk_gdpa(dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory am_fn = (PFN_vkAllocateMemory)g_vk_gdpa(dev, "vkAllocateMemory");
+    PFN_vkBindBufferMemory bbm_fn = (PFN_vkBindBufferMemory)g_vk_gdpa(dev, "vkBindBufferMemory");
+    PFN_vkGetBufferDeviceAddress bda_fn = (PFN_vkGetBufferDeviceAddress)g_vk_gdpa(dev, "vkGetBufferDeviceAddress");
+    if (!bda_fn) bda_fn = (PFN_vkGetBufferDeviceAddress)g_vk_gdpa(dev, "vkGetBufferDeviceAddressKHR");
+    PFN_vkGetPhysicalDeviceMemoryProperties gmp_fn =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceMemoryProperties");
+    PFN_vkCreatePipelineLayout cpl_fn = (PFN_vkCreatePipelineLayout)g_vk_gdpa(dev, "vkCreatePipelineLayout");
+    PFN_vkCreateShaderModule csm_fn = (PFN_vkCreateShaderModule)g_vk_gdpa(dev, "vkCreateShaderModule");
+    PFN_vkCreateComputePipelines ccp_fn = (PFN_vkCreateComputePipelines)g_vk_gdpa(dev, "vkCreateComputePipelines");
+    PFN_vkDestroyShaderModule dsm_fn = (PFN_vkDestroyShaderModule)g_vk_gdpa(dev, "vkDestroyShaderModule");
+    g_cvrs_cmd_copy = (PFN_vkCmdCopyBuffer)g_vk_gdpa(dev, "vkCmdCopyBuffer");
+    g_cvrs_cmd_barrier = (PFN_vkCmdPipelineBarrier)g_vk_gdpa(dev, "vkCmdPipelineBarrier");
+    g_cvrs_cmd_bind = (PFN_vkCmdBindPipeline)g_vk_gdpa(dev, "vkCmdBindPipeline");
+    g_cvrs_cmd_disp = (PFN_vkCmdDispatch)g_vk_gdpa(dev, "vkCmdDispatch");
+    g_cvrs_cmd_upd = (PFN_vkCmdUpdateBuffer)g_vk_gdpa(dev, "vkCmdUpdateBuffer");
+
+    if (!cb_fn || !gmr_fn || !am_fn || !bbm_fn || !bda_fn || !gmp_fn || !cpl_fn || !csm_fn || !ccp_fn ||
+        !g_cvrs_cmd_copy || !g_cvrs_cmd_barrier || !g_cvrs_cmd_bind || !g_cvrs_cmd_disp) {
+        LOGW("VKOPT CVRS3: missing Vulkan entrypoints; falling back to CVRS mode=2");
+        return;
+    }
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 256;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (cb_fn(dev, &bci, NULL, &g_cvrs_buf) != VK_SUCCESS) {
+        LOGW("VKOPT CVRS3: vkCreateBuffer failed");
+        return;
+    }
+
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof(mr));
+    gmr_fn(dev, g_cvrs_buf, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    gmp_fn(pd, &mp);
+    uint32_t mt = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((mr.memoryTypeBits & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mt = i; break;
+        }
+    }
+    if (mt == UINT32_MAX) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if (mr.memoryTypeBits & (1u << i)) { mt = i; break; }
+        }
+    }
+    if (mt == UINT32_MAX) {
+        LOGW("VKOPT CVRS3: no suitable memory type");
+        return;
+    }
+
+    VkMemoryAllocateFlagsInfo afi;
+    memset(&afi, 0, sizeof(afi));
+    afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &afi;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (am_fn(dev, &mai, NULL, &g_cvrs_mem) != VK_SUCCESS || bbm_fn(dev, g_cvrs_buf, g_cvrs_mem, 0) != VK_SUCCESS) {
+        LOGW("VKOPT CVRS3: alloc/bind failed");
+        return;
+    }
+
+    VkBufferDeviceAddressInfo bda_i;
+    memset(&bda_i, 0, sizeof(bda_i));
+    bda_i.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bda_i.buffer = g_cvrs_buf;
+    g_cvrs_bda = bda_fn(dev, &bda_i);
+    if (!g_cvrs_bda) {
+        LOGW("VKOPT CVRS3: vkGetBufferDeviceAddress returned 0");
+        return;
+    }
+
+    VkPipelineLayoutCreateInfo plci;
+    memset(&plci, 0, sizeof(plci));
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (cpl_fn(dev, &plci, NULL, &g_cvrs_prep_layout) != VK_SUCCESS) {
+        LOGW("VKOPT CVRS3: vkCreatePipelineLayout failed");
+        return;
+    }
+
+    uint32_t prep_spv[273];
+    memcpy(prep_spv, k_cvrs_prep_spv, sizeof(prep_spv));
+    prep_spv[109] = (uint32_t)(g_cvrs_bda & 0xffffffffu);
+    prep_spv[113] = (uint32_t)(g_cvrs_bda >> 32);
+    VkShaderModuleCreateInfo smci;
+    memset(&smci, 0, sizeof(smci));
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof(prep_spv);
+    smci.pCode = prep_spv;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (csm_fn(dev, &smci, NULL, &sm) != VK_SUCCESS) {
+        LOGW("VKOPT CVRS3: prep shader module creation failed");
+        return;
+    }
+    VkComputePipelineCreateInfo cpci;
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = sm;
+    cpci.stage.pName = "main";
+    cpci.layout = g_cvrs_prep_layout;
+    VkResult pr = ccp_fn(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &g_cvrs_prep_pipe);
+    if (dsm_fn) dsm_fn(dev, sm, NULL);
+    if (pr != VK_SUCCESS || !g_cvrs_prep_pipe) {
+        LOGW("VKOPT CVRS3: prep pipeline creation failed (%d)", (int)pr);
+        g_cvrs_prep_pipe = VK_NULL_HANDLE;
+        return;
+    }
+    g_cvrs_meta_bda = g_cvrs_bda + 28ULL;
+    LOGI("VKOPT CVRS3: Wave64 4-tile packer active (buf_bda=0x%llx meta_bda=0x%llx prep_pipe=%p)",
+         (unsigned long long)g_cvrs_bda, (unsigned long long)g_cvrs_meta_bda, (void *)g_cvrs_prep_pipe);
 }
 
 /* Device creation: ignore guest allocation callbacks (pass NULL) and filter unsupported exts. */
@@ -1751,6 +2428,69 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
             }
         }
     }
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat;
+    VkBool32 *bda_patched_field = NULL;
+    VkBool32 bda_saved_val = VK_FALSE;
+    int bda_enabled = 0;
+    if (vk_cvrs_mode() >= 3) {
+        int sup_bda = 0;
+        PFN_vkGetPhysicalDeviceFeatures2 gpdf2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceFeatures2");
+        if (gpdf2) {
+            VkPhysicalDeviceBufferDeviceAddressFeatures q_bda;
+            memset(&q_bda, 0, sizeof(q_bda));
+            q_bda.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            VkPhysicalDeviceFeatures2 q_f2;
+            memset(&q_f2, 0, sizeof(q_f2));
+            q_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            q_f2.pNext = &q_bda;
+            gpdf2(pd, &q_f2);
+            sup_bda = (q_bda.bufferDeviceAddress == VK_TRUE);
+        }
+        if (sup_bda) {
+            int found_struct = 0;
+            for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci.pNext; s; s = s->pNext) {
+                if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                    VkPhysicalDeviceVulkan12Features *v12 = (VkPhysicalDeviceVulkan12Features *)s;
+                    bda_patched_field = &v12->bufferDeviceAddress;
+                    bda_saved_val = v12->bufferDeviceAddress;
+                    v12->bufferDeviceAddress = VK_TRUE;
+                    found_struct = 1;
+                    break;
+                } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) {
+                    VkPhysicalDeviceBufferDeviceAddressFeatures *bf = (VkPhysicalDeviceBufferDeviceAddressFeatures *)s;
+                    bda_patched_field = &bf->bufferDeviceAddress;
+                    bda_saved_val = bf->bufferDeviceAddress;
+                    bf->bufferDeviceAddress = VK_TRUE;
+                    found_struct = 1;
+                    break;
+                }
+            }
+            if (!found_struct) {
+                memset(&bda_feat, 0, sizeof(bda_feat));
+                bda_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                bda_feat.pNext = (void *)ci.pNext;
+                bda_feat.bufferDeviceAddress = VK_TRUE;
+                ci.pNext = &bda_feat;
+            }
+            int bda_ext_already = 0;
+            for (uint32_t j = 0; j < ec; j++) {
+                if (strcmp(exts[j], "VK_KHR_buffer_device_address") == 0) { bda_ext_already = 1; break; }
+            }
+            if (!bda_ext_already && sup && ec < 128) {
+                for (uint32_t j = 0; j < sup_n; j++) {
+                    if (strcmp(sup[j].extensionName, "VK_KHR_buffer_device_address") == 0) {
+                        exts[ec++] = "VK_KHR_buffer_device_address";
+                        break;
+                    }
+                }
+            }
+            bda_enabled = 1;
+            LOGI("VKOPT CVRS3: requesting bufferDeviceAddress=1 (existing_struct=%d)", found_struct);
+        } else {
+            LOGI("VKOPT CVRS3: bufferDeviceAddress unsupported; falling back to mode=2");
+        }
+    }
     if (vk_prof_enabled() && sup) {
         const char *interesting[] = {
             "VK_KHR_shader_float16_int8", "VK_EXT_subgroup_size_control",
@@ -1774,8 +2514,12 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     ci.ppEnabledLayerNames = NULL;
 
     VkResult r = fn(pd, &ci, NULL, out_dev);
+    if (bda_patched_field) *bda_patched_field = bda_saved_val;
     if (r == VK_SUCCESS) {
         g_vk_phys_dev = pd;
+        if (bda_enabled && *out_dev) {
+            vk_init_cvrs3_device(pd, *out_dev);
+        }
         if (vrs_injected && *out_dev) {
             g_vrs_cmd = (PFN_vkCmdSetFragmentShadingRateKHR)g_vk_gdpa(*out_dev, "vkCmdSetFragmentShadingRateKHR");
             LOGI("VKOPT active: vrs=%d cmd=%p shad=%d zpre=%d ubwc=%d fog=%d vt=%d vel=%d",
@@ -1798,6 +2542,29 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
                 LOGI("VKPROF gpu='%s' api=0x%x tsPeriod=%.3fns tsCG=%u",
                      props.deviceName, props.apiVersion, g_prof_ts_period,
                      props.limits.timestampComputeAndGraphics);
+            }
+            PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR gpfsr =
+                (PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceFragmentShadingRatesKHR");
+            if (gpfsr) {
+                uint32_t rc = 0;
+                if (gpfsr(pd, &rc, NULL) == VK_SUCCESS && rc > 0) {
+                    if (rc > 16) rc = 16;
+                    VkPhysicalDeviceFragmentShadingRateKHR rates[16];
+                    for (uint32_t i = 0; i < rc; i++) {
+                        memset(&rates[i], 0, sizeof(rates[i]));
+                        rates[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+                    }
+                    if (gpfsr(pd, &rc, rates) == VK_SUCCESS) {
+                        char rbuf[256] = "";
+                        size_t rp = 0;
+                        for (uint32_t i = 0; i < rc && rp + 24 < sizeof(rbuf); i++) {
+                            rp += (size_t)snprintf(rbuf + rp, sizeof(rbuf) - rp, "%s%ux%u(s=%u)",
+                                                   i ? "," : "", rates[i].fragmentSize.width,
+                                                   rates[i].fragmentSize.height, (unsigned)rates[i].sampleCounts);
+                        }
+                        LOGI("VKPROF VRS_RATES: %s", rbuf);
+                    }
+                }
             }
             PFN_vkCreateQueryPool cqp = (PFN_vkCreateQueryPool)g_vk_gdpa(*out_dev, "vkCreateQueryPool");
             g_prof_cmd_ts = (PFN_vkCmdWriteTimestamp)g_vk_gdpa(*out_dev, "vkCmdWriteTimestamp");
@@ -1893,14 +2660,17 @@ static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
                 }
                 const char *pm_env = getenv("BG3_PRESENT_MODE");
                 VkPresentModeKHR req_pm = ci.presentMode;
-                if (pm_env && strcmp(pm_env, "mailbox") == 0 && has_mailbox) {
-                    ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-                    if (ci.minImageCount < 3) ci.minImageCount = 3;
+                if (pm_env && strcmp(pm_env, "fifo") == 0) {
+                    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
                 } else if (pm_env && strcmp(pm_env, "immediate") == 0 && has_immediate) {
                     ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-                } else if (pm_env && strcmp(pm_env, "fifo") == 0) {
-                    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                } else if (has_mailbox && (!pm_env || pm_env[0] == '\0' || strcmp(pm_env, "mailbox") == 0)) {
+                    /* MAILBOX eliminates FIFO VSync quantization cliffs (e.g. 120Hz/3 = 40 FPS)
+                     * with zero tearing; kernel-sleep frame pacer handles FPS cap cleanly. */
+                    ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+                    if (ci.minImageCount < 3) ci.minImageCount = 3;
                 }
+                g_swapchain_mailbox = (ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
                 LOGI("Swapchain presentModes=[%s] game_req=%d selected=%d", mbuf, (int)req_pm, (int)ci.presentMode);
             }
         }
@@ -2072,8 +2842,12 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
         }
         if (cap > 0 && cap <= 240) {
             pace_period_ns = 1000000000ULL / (uint64_t)cap;
-            LOGI("Host 60-FPS kernel-sleep pacer enabled: cap=%d (period=%.2fms)",
+            LOGI("Host kernel-sleep pacer enabled: cap=%d (period=%.2fms)",
                  cap, (double)pace_period_ns / 1e6);
+        } else if (g_swapchain_mailbox) {
+            /* Safety ceiling at 120 FPS in MAILBOX uncapped mode so loading screens don't spin at 1300 FPS. */
+            pace_period_ns = 1000000000ULL / 120ULL;
+            LOGI("Host kernel-sleep pacer: MAILBOX safety ceiling 120 FPS (8.33ms)");
         } else {
             pace_period_ns = 0;
             LOGI("Host frame pacer disabled (uncapped)");
@@ -2129,6 +2903,8 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
             __atomic_store_n(&g_pf_disp, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_pf_dispi, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_pf_bar, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_zpre_skip, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pf_zpre_kept, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_prof_state, 1, __ATOMIC_RELEASE);
         }
     }
@@ -2229,6 +3005,8 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_AcquireNextImage2KHR, host_fn);
     } else if (strcmp(name, "vkCreateImage") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_CreateImage, host_fn);
+    } else if (vk_cvrs_mode() >= 3 && strcmp(name, "vkCreateBuffer") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_custom_CreateBuffer, host_fn);
     } else if (strcmp(name, "vkGetPhysicalDeviceMemoryProperties") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_GetPhysicalDeviceMemoryProperties, host_fn);
     } else if (strcmp(name, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
@@ -2246,13 +3024,13 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetBlendConstants, host_fn);
     } else if (strcmp(name, "vkCmdSetFragmentShadingRateKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_thunk_CmdSetFragmentShadingRateKHR, host_fn);
-    } else if ((vk_prof_enabled() || vk_no_zpre_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCreateShaderModule") == 0) {
+    } else if ((vk_prof_enabled() || vk_no_zpre_enabled() || vk_vt_amort_enabled() || vk_cvrs_mode() > 0 || vk_fast_dither_enabled()) && strcmp(name, "vkCreateShaderModule") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_opt_CreateShaderModule, host_fn);
-    } else if ((vk_prof_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCreateComputePipelines") == 0) {
+    } else if ((vk_prof_enabled() || vk_vt_amort_enabled() || vk_cvrs_mode() >= 3) && strcmp(name, "vkCreateComputePipelines") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_opt_CreateComputePipelines, host_fn);
     } else if ((vk_vrs_mode() > 0 || vk_no_zpre_enabled() || vk_prof_enabled() >= 2) && strcmp(name, "vkCreateGraphicsPipelines") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_opt_CreateGraphicsPipelines, host_fn);
-    } else if ((vk_prof_enabled() || vk_cp_opt_active() || vk_no_zpre_enabled() || vk_vt_amort_enabled()) && strcmp(name, "vkCmdBindPipeline") == 0) {
+    } else if ((vk_prof_enabled() || vk_cp_opt_active() || vk_no_zpre_enabled() || vk_vt_amort_enabled() || vk_cvrs_mode() >= 3) && strcmp(name, "vkCmdBindPipeline") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_opt_CmdBindPipeline, host_fn);
     } else if (vk_hooks_active() && strcmp(name, "vkAllocateCommandBuffers") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_AllocateCommandBuffers, host_fn);
@@ -2274,9 +3052,9 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_CmdBeginRendering, host_fn);
     } else if (vk_prof_enabled() && (strcmp(name, "vkCmdEndRendering") == 0 || strcmp(name, "vkCmdEndRenderingKHR") == 0)) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_CmdEndRendering, host_fn);
-    } else if ((vk_prof_enabled() || vk_half_fog_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled()) && strcmp(name, "vkCmdDispatch") == 0) {
+    } else if ((vk_prof_enabled() || vk_half_fog_enabled() || vk_cp_opt_active() || vk_vt_amort_enabled() || vk_cvrs_mode() >= 3) && strcmp(name, "vkCmdDispatch") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDispatch, host_fn);
-    } else if ((vk_prof_enabled() || vk_cp_opt_active()) && strcmp(name, "vkCmdDispatchIndirect") == 0) {
+    } else if ((vk_prof_enabled() || vk_cp_opt_active() || vk_cvrs_mode() >= 3) && strcmp(name, "vkCmdDispatchIndirect") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDispatchIndirect, host_fn);
     } else if (vk_hooks_active() && strcmp(name, "vkCmdDraw") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_prof_CmdDraw, host_fn);
