@@ -24,6 +24,22 @@
 static Bg3ElfImage g_images[MAX_ELF_IMAGES];
 static int g_image_count = 0;
 
+typedef struct TextSegRange {
+    void *addr;
+    size_t len;
+} TextSegRange;
+#define MAX_TEXT_SEGS 16
+static TextSegRange g_text_segs[MAX_TEXT_SEGS];
+static int g_text_seg_count = 0;
+
+void bg3_elf_evict_text(void) {
+    for (int i = 0; i < g_text_seg_count; i++) {
+        if (g_text_segs[i].addr && g_text_segs[i].len > 0) {
+            madvise(g_text_segs[i].addr, g_text_segs[i].len, MADV_DONTNEED);
+        }
+    }
+}
+
 static uint64_t g_tls_src_va = 0;
 static size_t g_tls_filesz = 0;
 static size_t g_tls_memsz = 0;
@@ -107,11 +123,11 @@ static int load_one_elf(const char *path, const char *soname, uint64_t pref_base
     }
     size_t span = (size_t)(max_va - min_va);
 
-    /* Try preferred deterministic VA first (enables persistent ASLR-safe JIT disk cache). */
+    /* Reserve deterministic VA span as PROT_NONE (0 physical RAM until segments are mapped). */
     void *mem = mmap((void *)(uintptr_t)pref_base, span,
-                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                     PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
-        mem = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mem = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) {
             LOGE("mmap(%s, %zu) failed: %s", path, span, strerror(errno));
             free(phdrs);
@@ -122,24 +138,84 @@ static int load_one_elf(const char *path, const char *soname, uint64_t pref_base
     uint64_t base = (uint64_t)(uintptr_t)mem - min_va;
     int got_fixed = ((uint64_t)(uintptr_t)mem == pref_base);
 
-    /* Copy PT_LOAD file contents into mapped span. */
+    /* Map each PT_LOAD segment file-backed (MAP_PRIVATE | MAP_FIXED) whenever page-offset-aligned!
+     * This keeps ~185 MiB of x86-64 .text/.rodata as CLEAN evictable file pages instead of Private Dirty RAM. */
+    uint64_t prev_hi = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
-        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_filesz == 0) continue;
-        uint8_t *dst = (uint8_t *)(uintptr_t)(base + phdrs[i].p_vaddr);
-        size_t rem = (size_t)phdrs[i].p_filesz;
-        off_t off = (off_t)phdrs[i].p_offset;
-        while (rem > 0) {
-            ssize_t n = pread(fd, dst, rem, off);
-            if (n <= 0) {
-                LOGE("pread(%s) failed at off=0x%llx: %s", path, (unsigned long long)off, strerror(errno));
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t seg_lo = phdrs[i].p_vaddr & ~0xFFFULL;
+        uint64_t seg_mem_hi = align_up_sz(phdrs[i].p_vaddr + phdrs[i].p_memsz, 4096);
+        uint64_t seg_file_hi = (phdrs[i].p_filesz > 0)
+            ? align_up_sz(phdrs[i].p_vaddr + phdrs[i].p_filesz, 4096) : seg_lo;
+        int can_file_map = (phdrs[i].p_filesz > 0) &&
+                           (seg_lo >= prev_hi) &&
+                           ((phdrs[i].p_vaddr & 0xFFFULL) == (phdrs[i].p_offset & 0xFFFULL));
+        if (seg_mem_hi > prev_hi) prev_hi = seg_mem_hi;
+        if (can_file_map) {
+            off_t file_off = (off_t)(phdrs[i].p_offset & ~0xFFFULL);
+            size_t map_len = (size_t)(seg_file_hi - seg_lo);
+            void *p = mmap((void *)(uintptr_t)(base + seg_lo), map_len,
+                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, file_off);
+            if (p == MAP_FAILED) {
+                LOGE("file mmap(%s, seg=%d, len=%zu) failed: %s", path, i, map_len, strerror(errno));
                 munmap(mem, span);
                 free(phdrs);
                 close(fd);
                 return -1;
             }
-            dst += n;
-            off += n;
-            rem -= (size_t)n;
+            /* Track clean read-only executable .text segments so we can MADV_DONTNEED them after JIT cache load. */
+            if ((phdrs[i].p_flags & PF_X) && !(phdrs[i].p_flags & PF_W) && g_text_seg_count < MAX_TEXT_SEGS) {
+                g_text_segs[g_text_seg_count].addr = p;
+                g_text_segs[g_text_seg_count].len = map_len;
+                g_text_seg_count++;
+            }
+            /* Zero any trailing BSS bytes inside the last file-backed page (only touches that 1 page!). */
+            uint64_t file_end = phdrs[i].p_vaddr + phdrs[i].p_filesz;
+            if (phdrs[i].p_memsz > phdrs[i].p_filesz && file_end < seg_file_hi) {
+                uint64_t zend = phdrs[i].p_vaddr + phdrs[i].p_memsz;
+                if (zend > seg_file_hi) zend = seg_file_hi;
+                memset((void *)(uintptr_t)(base + file_end), 0, (size_t)(zend - file_end));
+            }
+            /* Map pure anonymous BSS tail beyond seg_file_hi. */
+            if (seg_mem_hi > seg_file_hi) {
+                void *bp = mmap((void *)(uintptr_t)(base + seg_file_hi),
+                                (size_t)(seg_mem_hi - seg_file_hi),
+                                PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (bp == MAP_FAILED) {
+                    LOGE("bss mmap(%s, seg=%d) failed: %s", path, i, strerror(errno));
+                    munmap(mem, span);
+                    free(phdrs);
+                    close(fd);
+                    return -1;
+                }
+            }
+        } else {
+            void *ap = mmap((void *)(uintptr_t)(base + seg_lo), (size_t)(seg_mem_hi - seg_lo),
+                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (ap == MAP_FAILED) {
+                LOGE("anon mmap(%s, seg=%d) failed: %s", path, i, strerror(errno));
+                munmap(mem, span);
+                free(phdrs);
+                close(fd);
+                return -1;
+            }
+            uint8_t *dst = (uint8_t *)(uintptr_t)(base + phdrs[i].p_vaddr);
+            size_t rem = (size_t)phdrs[i].p_filesz;
+            off_t off = (off_t)phdrs[i].p_offset;
+            while (rem > 0) {
+                ssize_t n = pread(fd, dst, rem, off);
+                if (n <= 0) {
+                    LOGE("pread(%s) failed at off=0x%llx: %s", path, (unsigned long long)off, strerror(errno));
+                    munmap(mem, span);
+                    free(phdrs);
+                    close(fd);
+                    return -1;
+                }
+                dst += n;
+                off += n;
+                rem -= (size_t)n;
+            }
         }
     }
 
@@ -432,6 +508,11 @@ int bg3_elf_load_all(const char *bin_dir, const char *cache_dir) {
         if (((cache_dir && cache_dir[0]) || has_aot) && g_images[0].base == 0x140000000ULL) {
             w64_jit_open_cache(cache_dir ? cache_dir : "");
         }
+        /* Drop file-backed x86-64 .text pages from RSS now that cached ARM64 code is loaded.
+         * Cold functions still fault in cleanly on demand from bin/bg3 if Lazy-JIT ever compiles them. */
+        bg3_elf_evict_text();
+        LOGI("Evicted %d file-backed x86-64 .text segment(s) from RSS (low_ram=%d phys=%llu MiB)",
+             g_text_seg_count, bg3_is_low_ram(), (unsigned long long)bg3_phys_ram_mb());
     }
     return 0;
 }

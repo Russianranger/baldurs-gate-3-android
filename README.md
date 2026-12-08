@@ -52,8 +52,8 @@ Tested end-to-end on **AYN Odin 3** (Snapdragon 8 Elite / Qualcomm Adreno 830, 2
 
 - **Architecture:** `arm64-v8a`, Android 10+ (API 29+)
 - **GPU:** Vulkan 1.3 with full desktop BC1–BC7 texture compression, geometry/tessellation shaders, descriptor indexing, timeline semaphores, buffer device address, and dynamic rendering (e.g., **Qualcomm Adreno 830 / Snapdragon 8 Elite**, tested on **AYN Odin 3**)
-- **RAM:** 16 GB+ recommended (tested on 24 GB AYN Odin 3)
-- **Storage:** ~150 GB free internal storage for the Linux / Steam Deck game files (`bin/bg3`, `bin/libOsiris.so`, `bin/libBink2x64.so`, and `Data/*.pak`)
+- **RAM:** 8 GB minimum (adaptive `low_ram` mode auto-activates at `<= 9.5 GB` with `720p` + Low textures, file-backed ELF `.text` eviction, `mmap` JIT cache, and dynamic `MemAvailable` Vulkan VRAM budget feedback; **~2.4 GB PSS** in 3D Menu / **~3.0–3.8 GB PSS** in-game); 16–24 GB recommended for Act 3 + high textures / mods
+- **Storage:** ~155 GB free internal or microSD storage (`getExternalFilesDirs` auto-detected) for the Linux / Steam Deck game files (`bin/bg3`, `bin/libOsiris.so`, `bin/libBink2x64.so`, and `Data/*.pak`)
 
 ---
 

@@ -1110,6 +1110,86 @@ static int32_t shim_getenv(SeCpu *c) {
     const char *k = (const char *)(uintptr_t)SYSV_ARG0(c);
     return sysv_ret(c, k ? (uint64_t)(uintptr_t)getenv(k) : 0);
 }
+uint64_t bg3_phys_ram_mb(void) {
+    static uint64_t cached_mb = 0;
+    if (cached_mb == 0) {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long psz = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && psz > 0) {
+            cached_mb = ((uint64_t)pages * (uint64_t)psz) / (1024ULL * 1024ULL);
+        } else {
+            cached_mb = 8192;
+        }
+    }
+    return cached_mb;
+}
+
+int bg3_is_low_ram(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BG3_LOW_RAM");
+        if (e && e[0]) {
+            cached = (atoi(e) != 0) ? 1 : 0;
+        } else {
+#ifdef __ANDROID__
+            cached = (bg3_phys_ram_mb() <= 9500ULL) ? 1 : 0;
+#else
+            cached = 0;
+#endif
+        }
+    }
+    return cached;
+}
+
+void bg3_reclaim_memory(int aggressive) {
+#ifdef __ANDROID__
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
+    bg3_elf_evict_text();
+    if (aggressive) {
+#ifdef M_PURGE_ALL
+        mallopt(M_PURGE_ALL, 0);
+#endif
+    }
+#else
+    (void)aggressive;
+    bg3_elf_evict_text();
+#endif
+}
+
+static void bg3_get_ram_caps_bytes(uint64_t *out_total, uint64_t *out_free) {
+    uint64_t phys_mb = bg3_phys_ram_mb();
+    uint64_t cap_mb = 10240ULL;
+    uint64_t free_mb = 8192ULL;
+    if (bg3_is_low_ram()) {
+        /* 8 GB Android device profile: leave ~3.5 GiB headroom for Android OS + SurfaceFlinger + GPU. */
+        cap_mb = 4096ULL;
+        free_mb = 2048ULL;
+    } else if (phys_mb <= 13500ULL) {
+        /* 12 GB Android device profile. */
+        cap_mb = 7168ULL;
+        free_mb = 4608ULL;
+    }
+    const char *e = getenv("BG3_RAM_CAP_MB");
+    if (e && e[0]) {
+        uint64_t v = (uint64_t)strtoull(e, NULL, 10);
+        if (v >= 2048ULL && v <= 16384ULL) {
+            cap_mb = v;
+            if (free_mb > (v * 3ULL) / 4ULL) free_mb = (v * 3ULL) / 4ULL;
+        }
+    }
+    static int logged = 0;
+    if (!logged) {
+        logged = 1;
+        LOGI("BG3MEM: phys=%llu MiB low_ram=%d ram_cap=%llu MiB free_cap=%llu MiB",
+             (unsigned long long)phys_mb, bg3_is_low_ram(),
+             (unsigned long long)cap_mb, (unsigned long long)free_mb);
+    }
+    if (out_total) *out_total = cap_mb * 1024ULL * 1024ULL;
+    if (out_free) *out_free = free_mb * 1024ULL * 1024ULL;
+}
+
 static int32_t shim_sysconf(SeCpu *c) {
     int name = (int)SYSV_ARG0(c);
     long r = -1;
@@ -1128,8 +1208,9 @@ static int32_t shim_sysconf(SeCpu *c) {
         case 85: {
             r = sysconf(_SC_PHYS_PAGES);
 #ifdef __ANDROID__
-            /* Cap reported physical RAM to 10 GiB so BG3 uses handheld memory budgets inside lmkd limits. */
-            const long max_pages = (long)((10ULL * 1024 * 1024 * 1024) / 4096ULL);
+            uint64_t max_b = 0;
+            bg3_get_ram_caps_bytes(&max_b, NULL);
+            const long max_pages = (long)(max_b / 4096ULL);
             if (r > max_pages) r = max_pages;
 #endif
             break;
@@ -1137,7 +1218,9 @@ static int32_t shim_sysconf(SeCpu *c) {
         case 86: {
             r = sysconf(_SC_AVPHYS_PAGES);
 #ifdef __ANDROID__
-            const long max_av = (long)((8ULL * 1024 * 1024 * 1024) / 4096ULL);
+            uint64_t max_fb = 0;
+            bg3_get_ram_caps_bytes(NULL, &max_fb);
+            const long max_av = (long)(max_fb / 4096ULL);
             if (r > max_av) r = max_av;
 #endif
             break;
@@ -1157,9 +1240,11 @@ static int32_t shim_sysinfo(SeCpu *c) {
     int r = sysinfo(si);
 #ifdef __ANDROID__
     if (r == 0 && si) {
+        uint64_t max_tb = 0, max_fb = 0;
+        bg3_get_ram_caps_bytes(&max_tb, &max_fb);
         unsigned long unit = si->mem_unit ? si->mem_unit : 1;
-        unsigned long max_total = (unsigned long)((10ULL * 1024 * 1024 * 1024) / unit);
-        unsigned long max_free = (unsigned long)((8ULL * 1024 * 1024 * 1024) / unit);
+        unsigned long max_total = (unsigned long)(max_tb / unit);
+        unsigned long max_free = (unsigned long)(max_fb / unit);
         if (si->totalram > max_total) si->totalram = max_total;
         if (si->freeram > max_free) si->freeram = max_free;
     }

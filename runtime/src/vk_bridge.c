@@ -3241,15 +3241,71 @@ static int32_t vk_custom_AcquireNextImage2KHR(SeCpu *c, void *ctx) {
     return sysv_ret(c, (uint64_t)(int64_t)r);
 }
 
-/* Cap reported unified device memory to 6 GiB on Android so BG3's VMA / VirtualTexture /
- * streaming pools stay comfortably inside Android lmkd's foreground process ceiling. */
+/* Read cached /proc/meminfo MemAvailable in MiB (refreshed at most every 500 ms). */
+static uint64_t vk_read_mem_available_mb(void) {
+    static uint64_t last_ns = 0;
+    static uint64_t cached_mb = 4096;
+    uint64_t now = vk_now_ns();
+    if (last_ns != 0 && (now - last_ns) < 500000000ULL) return cached_mb;
+    last_ns = now;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return cached_mb;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long long kb = 0;
+            if (sscanf(line + 13, "%llu", &kb) == 1) {
+                cached_mb = (uint64_t)(kb / 1024ULL);
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return cached_mb;
+}
+
+static void vk_get_vram_caps(VkDeviceSize *out_heap, VkDeviceSize *out_budget) {
+    uint64_t phys_mb = bg3_phys_ram_mb();
+    uint64_t heap_mb = 6144ULL;
+    uint64_t budg_mb = 5120ULL;
+    if (bg3_is_low_ram()) {
+        /* 8 GB Android device profile: cap unified VRAM so BG3's VMA & VT streamer stay inside lmkd limits. */
+        heap_mb = 2048ULL;
+        budg_mb = 1536ULL;
+    } else if (phys_mb <= 13500ULL) {
+        /* 12 GB Android device profile. */
+        heap_mb = 4096ULL;
+        budg_mb = 3276ULL;
+    }
+    const char *e = getenv("BG3_VRAM_CAP_MB");
+    if (e && e[0]) {
+        uint64_t v = (uint64_t)strtoull(e, NULL, 10);
+        if (v >= 1024ULL && v <= 8192ULL) {
+            heap_mb = v;
+            budg_mb = (v * 4ULL) / 5ULL;
+        }
+    }
+    static int logged = 0;
+    if (!logged) {
+        logged = 1;
+        LOGI("VKOPT VRAM: phys=%llu MiB low_ram=%d heap_cap=%llu MiB budget_cap=%llu MiB",
+             (unsigned long long)phys_mb, bg3_is_low_ram(),
+             (unsigned long long)heap_mb, (unsigned long long)budg_mb);
+    }
+    if (out_heap) *out_heap = (VkDeviceSize)heap_mb * 1024ULL * 1024ULL;
+    if (out_budget) *out_budget = (VkDeviceSize)budg_mb * 1024ULL * 1024ULL;
+}
+
+/* Adaptive unified VRAM cap on Android so BG3's VMA / VirtualTexture / streaming pools
+ * stay comfortably inside Android lmkd's foreground process ceiling (incl. 8 GB devices). */
 static void clamp_vk_mem_props(VkPhysicalDeviceMemoryProperties *props) {
 #ifdef __ANDROID__
     if (!props) return;
-    const VkDeviceSize kMaxHeap = 6ULL * 1024 * 1024 * 1024;
+    VkDeviceSize max_heap = 0;
+    vk_get_vram_caps(&max_heap, NULL);
     for (uint32_t i = 0; i < props->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
-        if (props->memoryHeaps[i].size > kMaxHeap) {
-            props->memoryHeaps[i].size = kMaxHeap;
+        if (props->memoryHeaps[i].size > max_heap) {
+            props->memoryHeaps[i].size = max_heap;
         }
     }
 #else
@@ -3272,13 +3328,26 @@ static int32_t vk_custom_GetPhysicalDeviceMemoryProperties2(SeCpu *c, void *ctx)
     if (props2) {
         clamp_vk_mem_props(&props2->memoryProperties);
 #ifdef __ANDROID__
-        /* Also clamp VkPhysicalDeviceMemoryBudgetPropertiesEXT if chained in pNext. */
-        const VkDeviceSize kMaxBudget = 5ULL * 1024 * 1024 * 1024;
+        /* Clamp VkPhysicalDeviceMemoryBudgetPropertiesEXT with real-time MemAvailable pressure feedback. */
+        VkDeviceSize max_budget = 0;
+        vk_get_vram_caps(NULL, &max_budget);
+        int low_ram = bg3_is_low_ram();
+        uint64_t avail_mb = low_ram ? vk_read_mem_available_mb() : 4096ULL;
+        if (low_ram && avail_mb < 1536ULL) {
+            /* Dynamically tighten reported budget as system MemAvailable drops so BG3 evicts VT/assets cleanly. */
+            uint64_t dyn_mb = (avail_mb > 768ULL) ? (900ULL + ((avail_mb - 768ULL) * 636ULL) / 768ULL) : 900ULL;
+            VkDeviceSize dyn_b = (VkDeviceSize)dyn_mb * 1024ULL * 1024ULL;
+            if (dyn_b < max_budget) max_budget = dyn_b;
+        }
         for (VkBaseOutStructure *s = (VkBaseOutStructure *)props2->pNext; s; s = s->pNext) {
             if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
                 VkPhysicalDeviceMemoryBudgetPropertiesEXT *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
                 for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++) {
-                    if (b->heapBudget[i] > kMaxBudget) b->heapBudget[i] = kMaxBudget;
+                    if (b->heapBudget[i] > max_budget) b->heapBudget[i] = max_budget;
+                    if (low_ram && avail_mb < 1024ULL && b->heapBudget[i] > 0) {
+                        VkDeviceSize pressure_usage = (b->heapBudget[i] * 92ULL) / 100ULL;
+                        if (b->heapUsage[i] < pressure_usage) b->heapUsage[i] = pressure_usage;
+                    }
                 }
             }
         }
@@ -3478,13 +3547,22 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
             unsigned long long y_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_yield_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
             unsigned long long f_pf = (unsigned long long)(__atomic_exchange_n(&g_bg3_futex_cnt, 0, __ATOMIC_RELAXED) / (uint64_t)win_frames);
             int gpu_pct = vk_read_adreno_gpu_busy();
-            LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms pace=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% frames=%llu",
-                 fps, avg_ms, p95_ms, max_ms, pres_ms, pace_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)frames);
+            if (bg3_is_low_ram()) {
+                uint64_t avail_mb = vk_read_mem_available_mb();
+                LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms pace=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% memAvail=%lluMB frames=%llu",
+                     fps, avg_ms, p95_ms, max_ms, pres_ms, pace_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)avail_mb, (unsigned long long)frames);
+            } else {
+                LOGI("PERF fps=%.1f avg=%.1fms p95=%.1fms max=%.1fms pres=%.1fms pace=%.1fms acq=%.1fms wait=%.1fms slp=%.1fms sy=%llu fx=%llu gpu=%d%% frames=%llu",
+                     fps, avg_ms, p95_ms, max_ms, pres_ms, pace_ms, acq_ms, wait_ms, slp_ms, y_pf, f_pf, gpu_pct, (unsigned long long)frames);
+            }
             win_start_ns = t_end;
             pres_acc_ns = 0;
             pace_acc_ns = 0;
             win_frames = 0;
         }
+    }
+    if (bg3_is_low_ram() && (frames % 180ULL) == 0ULL) {
+        bg3_reclaim_memory(0);
     }
     if (frames <= 5) {
         LOGI("vkQueuePresentKHR frame=%llu res=%d", (unsigned long long)frames, (int)r);

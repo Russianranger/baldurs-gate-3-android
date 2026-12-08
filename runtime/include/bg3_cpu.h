@@ -243,6 +243,12 @@ extern int g_bg3_max_width;
 extern int g_bg3_max_height;
 extern volatile int g_bg3_should_quit;
 
+/* Adaptive RAM budget & memory reclaim helpers (8 GB Android device support). */
+uint64_t bg3_phys_ram_mb(void);
+int bg3_is_low_ram(void);
+void bg3_elf_evict_text(void);
+void bg3_reclaim_memory(int aggressive);
+
 /* Subsystem registration (called once before ELF relocation). */
 void bg3_register_libc_shims(void);
 void bg3_register_pthread_shims(void);

@@ -52,6 +52,26 @@ public class Launcher extends Activity {
     private volatile boolean busy = false;
 
     public static File gameDir(Context ctx) {
+        File[] dirs = ctx.getExternalFilesDirs(null);
+        File bestEmpty = null;
+        long bestFree = -1;
+        if (dirs != null) {
+            for (File d : dirs) {
+                if (d == null) continue;
+                File g = new File(d, "game");
+                if (new File(g, "bin/bg3").isFile() && new File(g, "Data/Engine.pak").isFile()) {
+                    return g;
+                }
+                if (d.isDirectory() || d.mkdirs()) {
+                    long free = d.getUsableSpace();
+                    if (free > bestFree) {
+                        bestFree = free;
+                        bestEmpty = g;
+                    }
+                }
+            }
+        }
+        if (bestEmpty != null) return bestEmpty;
         File base = ctx.getExternalFilesDir(null);
         if (base == null) base = ctx.getFilesDir();
         return new File(base, "game");

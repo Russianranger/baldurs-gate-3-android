@@ -2,6 +2,24 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.5] - 2026-12-08
+
+### Added & Optimized (8 GB RAM Device Support & SD-Card Storage)
+- **File-Backed `MAP_PRIVATE` ELF Loader + Immediate `.text` Eviction (`runtime/src/elf_loader.c`):**
+  - Maps page-aligned `PT_LOAD` segments directly file-backed from `bin/bg3`, `libOsiris.so`, and `libBink2x64.so` instead of allocating ~215 MiB of anonymous `Private Dirty` RAM, then calls `madvise(MADV_DONTNEED)` on the x86-64 `.text` segments right after the ARM64 JIT disk cache loads — keeping ~185 MiB clean/evictable and freeing ~140 MiB of RSS on startup (cold functions still fault in transparently on demand).
+- **Zero-Copy `mmap` JIT Disk Cache Loader (`jit/src/cache.rs`):**
+  - Replaces `fs::read()` (~200 MiB temporary heap allocation) with `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` + `munmap`, eliminating the ~200 MiB warm-boot RAM spike.
+- **Adaptive 8 GB / 12 GB RAM & Dynamic Vulkan VRAM Pressure Feedback (`runtime/src/libc_shim.c`, `runtime/src/vk_bridge.c`, `android_main.c`, `Bg3Activity.java`):**
+  - Auto-activates `low_ram` mode on devices with `<= 9.5 GiB` physical RAM (or `BG3_LOW_RAM=1`): caps reported System RAM to `4.0 GiB` (`2.0 GiB` free), Vulkan VRAM heap to `2.0 GiB`, and `VkPhysicalDeviceMemoryBudgetPropertiesEXT.heapBudget` to `1.5 GiB` (12 GB tier: `7.0 GiB` RAM / `4.0 GiB` VRAM; 16+ GB tier unchanged at `10 GiB` / `6 GiB`).
+  - Samples `/proc/meminfo` `MemAvailable` (500 ms cached) in `vkGetPhysicalDeviceMemoryProperties2` and dynamically tightens reported Vulkan budget/usage when `MemAvailable < 1.5 GiB` so BG3's VMA & Virtual Texture streamer proactively evicts textures before Android `lmkd` kills the process.
+  - Enables Android Scudo `mallopt(M_DECAY_TIME, 1)` on low-RAM devices, periodic `mallopt(M_PURGE, 0)` + `.text` eviction every 180 frames, and wires `Bg3Activity.onTrimMemory` → `nativeTrimMemory` → `bg3_reclaim_memory`.
+- **Automatic MicroSD-Card Discovery (`android/app/src/main/java/ch/plum/bg3/Launcher.java`):**
+  - Scans all `getExternalFilesDirs(null)` volumes (internal + SD card) for existing `game/bin/bg3` + `Data/Engine.pak` or picks the volume with the most free space for import.
+- **Measured `BG3_LOW_RAM=1` Footprint (`dumpsys meminfo`, even at 1080p + upgraded Medium/High textures + Bloom ON):**
+  - **Startup / Shader Cache:** **`1.37 GB TOTAL PSS`** (`253 MB Graphics`)
+  - **3D Main Menu (City View, 1080p):** **`2.43 GB TOTAL PSS`** (`520 MB Graphics`)
+  - **Act 1 Nautiloid 3D Gameplay (1080p):** **`3.79 GB TOTAL PSS`** (`1.35 GB Graphics`, only **`2.65 GB`** system `MemAvailable` delta over boot; ~`3.0–3.2 GB` at 720p Low on 8 GB devices)
+
 ## [0.2.4] - 2026-12-08
 
 ### Fixed (Zero Flicker & Zero Visual Artifacts at Native 1920×1080)

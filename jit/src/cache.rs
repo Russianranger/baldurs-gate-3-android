@@ -17,8 +17,58 @@ use crate::memory::HELPER_COUNT;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+struct MmapReadOnly {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl MmapReadOnly {
+    fn map_file(f: &File) -> Option<Self> {
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        unsafe {
+            libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+        }
+        Some(Self {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapReadOnly {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr as *mut _, self.len, libc::MADV_DONTNEED);
+                libc::munmap(self.ptr as *mut _, self.len);
+            }
+        }
+    }
+}
 
 const CACHE_MAGIC: &[u8; 8] = b"BG3JIT01";
 const CACHE_VERSION: u32 = 15;
@@ -309,7 +359,7 @@ impl DiskCache {
     where
         F: FnMut(u64) -> Option<usize>,
     {
-        let mut disk_raw: Vec<u8> = Vec::new();
+        let mut disk_mmap: Option<MmapReadOnly> = None;
         let mut header_ok = false;
         let mut valid_len = 0u64;
         let mut path = PathBuf::new();
@@ -336,13 +386,15 @@ impl DiskCache {
                         let _ = fs::remove_file(&old_f);
                     }
                 }
-                if let Ok(raw) = fs::read(&path) {
-                    let mut tmp = Vec::new();
-                    let (ok, vlen) = parse_bundle_records(&raw, pe_size, 0, &mut tmp);
-                    header_ok = ok;
-                    valid_len = vlen;
-                    if ok {
-                        disk_raw = raw;
+                if let Ok(f) = File::open(&path) {
+                    if let Some(mm) = MmapReadOnly::map_file(&f) {
+                        let mut tmp = Vec::new();
+                        let (ok, vlen) = parse_bundle_records(mm.as_slice(), pe_size, 0, &mut tmp);
+                        header_ok = ok;
+                        valid_len = vlen;
+                        if ok {
+                            disk_mmap = Some(mm);
+                        }
                     }
                 }
             }
@@ -355,12 +407,13 @@ impl DiskCache {
                 sources.push(aot);
             }
         }
-        if !disk_raw.is_empty() {
-            sources.push(&disk_raw);
+        if let Some(ref mm) = disk_mmap {
+            sources.push(mm.as_slice());
         }
 
         let (loaded, direct_patched, direct_total, plt_patched) =
             load_bundles(&sources, pe_size, arena, nt_table, resolve_extra_direct);
+        drop(disk_mmap);
 
         let writer = if path.as_os_str().is_empty() {
             None

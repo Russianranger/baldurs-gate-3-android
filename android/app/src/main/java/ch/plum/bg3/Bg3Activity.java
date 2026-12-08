@@ -31,6 +31,7 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     static native void nativeControllerAxis(int axis, int value16);
     static native void nativeMouseEvent(int x, int y, int button, boolean down, boolean isMotion);
     static native void nativeKeyEvent(int scancode, int keycode, boolean down);
+    static native void nativeTrimMemory(int level);
 
     private SurfaceView surfaceView;
     private PadView padView;
@@ -179,6 +180,14 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     protected void onDestroy() {
         nativeStop();
         super.onDestroy();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (started) {
+            nativeTrimMemory(level);
+        }
     }
 
     private boolean handleTouchMouse(View v, MotionEvent ev) {

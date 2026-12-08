@@ -7,6 +7,7 @@
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -292,8 +293,16 @@ static void *bg3_engine_thread(void *opaque) {
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
 
-    LOGI("Starting BG3 Clean-Room Lazy JIT: game=%s user=%s res_cap=%dx%d",
-         lp->game_dir, lp->user_dir, g_bg3_max_width, g_bg3_max_height);
+    LOGI("Starting BG3 Clean-Room Lazy JIT: game=%s user=%s res_cap=%dx%d low_ram=%d phys=%lluMB",
+         lp->game_dir, lp->user_dir, g_bg3_max_width, g_bg3_max_height,
+         bg3_is_low_ram(), (unsigned long long)bg3_phys_ram_mb());
+
+    if (bg3_is_low_ram()) {
+#ifdef M_DECAY_TIME
+        /* Tell Android Scudo allocator to purge freed pages immediately on 8 GB devices. */
+        mallopt(M_DECAY_TIME, 1);
+#endif
+    }
 
     if (bg3_elf_load_all(bin_dir, cache_dir) != 0) {
         LOGE("bg3_elf_load_all failed for %s", bin_dir);
@@ -527,4 +536,11 @@ JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeKeyEvent(
     memcpy(ev + 16, &scancode, 4);
     memcpy(ev + 20, &keycode, 4);
     bg3_sdl_push_event(ev);
+}
+
+JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeTrimMemory(
+        JNIEnv *env, jclass cls, jint level) {
+    (void)env; (void)cls;
+    LOGI("onTrimMemory(level=%d) -> reclaiming native heap & x86 .text pages", (int)level);
+    bg3_reclaim_memory(level >= 10);
 }
