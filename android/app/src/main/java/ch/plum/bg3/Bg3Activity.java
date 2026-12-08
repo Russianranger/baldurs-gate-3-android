@@ -37,13 +37,13 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     private PadView padView;
     private int maxW = 1280;
     private int maxH = 720;
+    private float targetRefreshHz = 60f;
     private boolean started = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        requestHighRefreshRate();
         hideSystemUi();
 
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
@@ -68,9 +68,11 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         else { maxW = 1280; maxH = 720; }
 
         SaveManager.applyPerformancePreset(this, preset, maxW, maxH);
-        nativeSetEnv("BG3_PRESENT_MODE", preset == SaveManager.PRESET_CUSTOM ? "" : "mailbox");
+        nativeSetEnv("BG3_PRESENT_MODE", "fifo");
         nativeSetEnv("BG3_FPS_CAP", preset == SaveManager.PRESET_CUSTOM ? "0" : "60");
         nativeSetEnv("BG3_STEAMDECK", preset == SaveManager.PRESET_CUSTOM ? "1" : "0");
+        targetRefreshHz = (preset == SaveManager.PRESET_CUSTOM) ? 120f : 60f;
+        requestTargetRefreshRate(targetRefreshHz);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -105,16 +107,19 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         return false;
     }
 
-    private void requestHighRefreshRate() {
+    private void requestTargetRefreshRate(float targetHz) {
         try {
             Display disp = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                     ? getDisplay()
                     : getWindowManager().getDefaultDisplay();
             if (disp == null) return;
             Display.Mode best = null;
+            float bestDiff = Float.MAX_VALUE;
             for (Display.Mode m : disp.getSupportedModes()) {
-                if (best == null || m.getRefreshRate() > best.getRefreshRate()) {
+                float diff = Math.abs(m.getRefreshRate() - targetHz);
+                if (best == null || diff < bestDiff) {
                     best = m;
+                    bestDiff = diff;
                 }
             }
             if (best != null) {
@@ -125,14 +130,14 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable ignored) {}
     }
 
-    private static void applySurfaceFrameRate(Surface surf) {
+    private void applySurfaceFrameRate(Surface surf) {
         if (surf == null) return;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                surf.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                surf.setFrameRate(targetRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                         Surface.CHANGE_FRAME_RATE_ALWAYS);
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                surf.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                surf.setFrameRate(targetRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
             }
         } catch (Throwable ignored) {}
     }

@@ -2,6 +2,17 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.7] - 2026-12-08
+
+### Fixed (Eliminated Title Screen Shadow, VRS & MAILBOX/OLED Flicker)
+- **Native `VK_PRESENT_MODE_FIFO_KHR` Default + Matched 60 Hz Display Mode (`Bg3Activity.java`, `runtime/src/vk_bridge.c`):**
+  - 60 FPS `screenrecord` analysis on AYN Odin 3 showed `MAILBOX` (`pm=1`) dropped ~45% of rendered Title Screen frames (`51` unique frames / 2 s at 47 FPS vs `75–81` under `FIFO`), while requesting `120 Hz` on a `60 Hz`-capped display mode conflicted with SurfaceFlinger's OLED refresh selector.
+  - Restored BG3's native `VK_PRESENT_MODE_FIFO_KHR` (`pm=2`) as default and aligned `Bg3Activity` display/surface refresh requests to `60 Hz` for 60-FPS-capped presets (`120 Hz` for uncapped Custom).
+- **Disabled Shadow-Cascade Skipping (`BG3_SHAD=0` Default, `runtime/src/vk_bridge.c`):**
+  - BG3 emits an `oldLayout = VK_IMAGE_LAYOUT_UNDEFINED` barrier before `LOAD_OP_CLEAR` shadow passes; skipping `CLEAR`+draw on odd frames via `load_rp` caused 24 Hz distant-shadow flicker across the Title Screen castle walls and city (`3,201` oscillating pixels → `693`, **-78%**).
+- **Disabled Coarse VRS on Shadow Masks & HDR Transparents (`BG3_VRS=0` Default, `runtime/src/vk_bridge.c`):**
+  - Disabling `4×4` VRS on `R8_UNORM` screen-space shadow masks and `2×2` VRS on `B10G11R11` transparents eliminated 4×4 shadow-block jumping on wind-moving foliage and castle walls (strong flicker pixels cut **-86%**, matching clean unoptimized baseline while keeping edge-preserving Wave64 `BG3_CVRS=3`, `BG3_FAST_DITHER=1`, and Vulkan 1.3 `STORE_OP_NONE` `BG3_UBWC=1` active).
+
 ## [0.2.6] - 2026-12-08
 
 ### Fixed (Eliminated Pitch-Black/Broken Hair, Missing Faces, Silhouette Halos & Shadow Flicker)

@@ -737,13 +737,9 @@ static inline int vk_cp_in_list(uint32_t id, const uint32_t *lst, int cnt) {
 static inline int vk_vrs_mode(void) {
     if (g_vrs_mode < 0) {
         const char *e = getenv("BG3_VRS");
-#ifdef __ANDROID__
-        /* Default 1 = safe smooth-pass-only VRS (Sky/ShadowMask/Velocity/Transparents).
-         * G-Buffer & Decals stay strictly 1x1 so dithered hair & faces never turn black! */
-        g_vrs_mode = (e && e[0]) ? atoi(e) : 1;
-#else
+        /* Default OFF: 4x4 VRS on R8_UNORM shadow mask & 2x2 on HDR/G-Buffer caused
+         * shadow-block jumping on foliage/castle walls and black hair. Opt-in via BG3_VRS=1|2. */
         g_vrs_mode = (e && e[0]) ? atoi(e) : 0;
-#endif
     }
     return g_vrs_mode;
 }
@@ -751,13 +747,9 @@ static inline int vk_vrs_mode(void) {
 static inline int vk_shad_mode(void) {
     if (g_shad_mode < 0) {
         const char *e = getenv("BG3_SHAD");
-#ifdef __ANDROID__
-        /* Default 1 = safe distant sun cascade stagger (k>=2 only; never skips near/mid cascades,
-         * dynamic LOAD character shadows, or D32_SFLOAT point/spot light shadows). */
-        g_shad_mode = (e && e[0]) ? atoi(e) : 1;
-#else
+        /* Default OFF: BG3 transitions shadow maps with oldLayout=UNDEFINED before BeginRenderPass,
+         * so skipping CLEAR+draw on odd frames causes 24 Hz distant shadow flicker on Adreno. */
         g_shad_mode = (e && e[0]) ? atoi(e) : 0;
-#endif
     }
     return g_shad_mode;
 }
@@ -3213,15 +3205,15 @@ static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
                 }
                 const char *pm_env = getenv("BG3_PRESENT_MODE");
                 VkPresentModeKHR req_pm = ci.presentMode;
-                if (pm_env && strcmp(pm_env, "fifo") == 0) {
-                    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                } else if (pm_env && strcmp(pm_env, "immediate") == 0 && has_immediate) {
+                if (pm_env && strcmp(pm_env, "immediate") == 0 && has_immediate) {
                     ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-                } else if (has_mailbox && (!pm_env || pm_env[0] == '\0' || strcmp(pm_env, "mailbox") == 0)) {
-                    /* MAILBOX eliminates FIFO VSync quantization cliffs (e.g. 120Hz/3 = 40 FPS)
-                     * with zero tearing; kernel-sleep frame pacer handles FPS cap cleanly. */
+                } else if (pm_env && strcmp(pm_env, "mailbox") == 0 && has_mailbox) {
                     ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
                     if (ci.minImageCount < 3) ci.minImageCount = 3;
+                } else {
+                    /* Default FIFO: matches BG3's native swapchain sync (zero dropped frames,
+                     * zero SurfaceFlinger/OLED MAILBOX flicker on Android 15/16 handhelds). */
+                    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
                 }
                 g_swapchain_mailbox = (ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
                 LOGI("Swapchain presentModes=[%s] game_req=%d selected=%d", mbuf, (int)req_pm, (int)ci.presentMode);
