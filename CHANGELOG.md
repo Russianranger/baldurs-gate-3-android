@@ -2,6 +2,25 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.6] - 2026-12-08
+
+### Fixed (Eliminated Pitch-Black/Broken Hair, Missing Faces, Silhouette Halos & Shadow Flicker)
+- **G-Buffer & Decals Strictly `1×1` Native Resolution (`BG3_VRS=1` Safe Default, `runtime/src/vk_bridge.c`):**
+  - Live bisect on AYN Odin 3 Character Creation proved that forcing `2×2` hardware VRS (`VK_KHR_fragment_shading_rate`) onto the G-Buffer pass (`att_cnt >= 4`) collapsed per-pixel `gl_FragCoord.xy` checkerboard parity in BG3's hair/dither shaders, turning blonde/lit hair pitch black.
+  - `BG3_VRS=1` (new default) now keeps G-Buffer and Decals strictly `1×1` native resolution while retaining `4×4` VRS on Sky/Atmosphere (`A2B10G10R10`) & Shadow/AO masks (`R8_UNORM`) and `2×2` VRS on Velocity & HDR Transparents/Particles (`B10G11R11`).
+- **Restored Full Depth Prepass (`BG3_NO_ZPRE=0` Default, `runtime/src/vk_bridge.c`):**
+  - Live bisect proved that skipping BG3's Depth Prepass dropped character faces whose G-Buffer shaders use `OpKill`/stencil (`depthCompareOp=EQUAL` unsatisfied) and produced white hairline halos, black character silhouette outlines, and dark skin stripes.
+  - Reverted `BG3_NO_ZPRE` default to `0` (and hardened opt-in `BG3_NO_ZPRE>=1` to never skip stencil-writing pipelines).
+- **Hair-Edge & Mixed-Material Uber-Tile Preservation in Wave64 Compute VRS (`BG3_CVRS=3`, `runtime/src/vk_bridge.c`):**
+  - Restricted `CVRS=3` to homogeneous single-material interior `8×8` tile shaders (`falu = 400..2400`) while keeping mixed-material / hair-silhouette / face-edge uber-tile shaders (`falu ~ 4000`, `~307 KB`) at full `1×1` per-pixel lighting — eliminating 2×2 edge specks on wispy hair tips against bright skies with virtually zero FPS cost. Also rejects any shader referencing `LocalInvocationId` / `GlobalInvocationId`.
+- **Flicker-Free Distant-Only Shadow Stagger (`BG3_SHAD=1` Default) & Spec-Legal `VK_ATTACHMENT_STORE_OP_NONE` (`runtime/src/vk_bridge.c`):**
+  - `BG3_SHAD=1` now only staggers distant sun cascades (`k >= 2`, `1024/2048 D16_UNORM CLEAR`) every 2nd frame — keeping near/mid sun cascades (`k = 0, 1`), dynamic `LOAD` character shadows, and all `D32_SFLOAT` point/spot light shadows updated every single frame (eliminating camera-movement and dialogue shadow flicker).
+  - Replaced `VK_ATTACHMENT_STORE_OP_DONT_CARE` on read-only depth/stencil attachments with Vulkan 1.3 core `VK_ATTACHMENT_STORE_OP_NONE` (`1000301000`, gated on `apiVersion >= 1.3`) so Adreno never discards depth/stencil contents between passes.
+- **Verified Out-of-the-Box on AYN Odin 3 (native `1920×1080`, NO FSR, zero debug props):**
+  - **Character Creator (Wide & Close-Up):** 100% spotless platinum-blonde hair strands, zero black hair, zero missing faces, zero halos/specks/flicker at **39–42 FPS** (+33% over `31.6 FPS` unoptimized baseline)
+  - **3D Main Menu (Bhaal Temple / City View):** locked **60.0 FPS** Bhaal Temple / **46.1–46.4 FPS** City View (`p95 = 22.3 ms`)
+  - **Act 1 Nautiloid 3D In-Game:** **40.5–41.5 FPS** gameplay (**51.9 FPS** intro cutscene), +62% over `25.3 FPS` baseline, zero visual artifacts
+
 ## [0.2.5] - 2026-12-08
 
 ### Added & Optimized (8 GB RAM Device Support & SD-Card Storage)

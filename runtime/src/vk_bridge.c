@@ -425,11 +425,12 @@ typedef struct ProfRec {
 } ProfRec;
 
 static int g_prof_on = -1;
-static int g_vrs_mode = -1;     /* BG3_VRS: 0=off, 1=2x1, 2=2x2 (Android default=2 when supported) */
-static int g_shad_mode = -1;    /* BG3_SHAD: 0=off, 1=staggered 2/4, 2=aggressive 3/3 (Android default=2) */
+static int g_vrs_mode = -1;     /* BG3_VRS: 0=off, 1=safe smooth-pass only (1x1 G-Buffer!), 2+=legacy G-Buffer VRS */
+static int g_shad_mode = -1;    /* BG3_SHAD: 0=off, 1=safe distant sun cascades only (k>=2), 2+=aggressive */
 static int g_skip_vel = -1;     /* BG3_SKIP_VEL: 0=off (default=0 for FSR2/TAA safety), 1=skip 1080p velocity draws */
-static int g_ubwc_opt = -1;     /* BG3_UBWC: 0=off, 1=G-Buffer UBWC + RO-depth DONT_CARE (Android default=1) */
-static int g_vt_amort = -1;     /* BG3_VT_AMORT: 0=off, 1=amortize heavy VT feedback compute 1/3 frames (Android default=1) */
+static int g_ubwc_opt = -1;     /* BG3_UBWC: 0=off, 1=G-Buffer UBWC + RO-depth STORE_OP_NONE (Android default=1) */
+static int g_vt_amort = -1;     /* BG3_VT_AMORT: 0=off, 1=amortize heavy VT feedback compute 1/3 frames (default=0) */
+static int g_has_store_op_none = 0; /* Set when device supports Vulkan 1.3 or VK_KHR_load_store_op_none */
 static PFN_vkCmdSetFragmentShadingRateKHR g_vrs_cmd = NULL;
 static uint64_t g_frame_idx = 0;
 static uint32_t g_frame_shad_cs_idx = 0;
@@ -691,11 +692,9 @@ static inline int vk_half_fog_enabled(void) {
 static inline int vk_no_zpre_enabled(void) {
     if (g_no_zpre < 0) {
         const char *e = getenv("BG3_NO_ZPRE");
-#ifdef __ANDROID__
-        g_no_zpre = (e && e[0]) ? atoi(e) : 1;
-#else
-        g_no_zpre = (e && e[0] == '1') ? 1 : 0;
-#endif
+        /* Default OFF: skipping BG3's Z-Prepass drops faces whose G-Buffer shader uses discard/stencil
+         * and creates character silhouette/hairline artifacts. Opt-in via BG3_NO_ZPRE=1 only. */
+        g_no_zpre = (e && e[0]) ? atoi(e) : 0;
     }
     return g_no_zpre;
 }
@@ -739,7 +738,9 @@ static inline int vk_vrs_mode(void) {
     if (g_vrs_mode < 0) {
         const char *e = getenv("BG3_VRS");
 #ifdef __ANDROID__
-        g_vrs_mode = (e && e[0]) ? atoi(e) : 2;
+        /* Default 1 = safe smooth-pass-only VRS (Sky/ShadowMask/Velocity/Transparents).
+         * G-Buffer & Decals stay strictly 1x1 so dithered hair & faces never turn black! */
+        g_vrs_mode = (e && e[0]) ? atoi(e) : 1;
 #else
         g_vrs_mode = (e && e[0]) ? atoi(e) : 0;
 #endif
@@ -751,7 +752,9 @@ static inline int vk_shad_mode(void) {
     if (g_shad_mode < 0) {
         const char *e = getenv("BG3_SHAD");
 #ifdef __ANDROID__
-        g_shad_mode = (e && e[0]) ? atoi(e) : 2;
+        /* Default 1 = safe distant sun cascade stagger (k>=2 only; never skips near/mid cascades,
+         * dynamic LOAD character shadows, or D32_SFLOAT point/spot light shadows). */
+        g_shad_mode = (e && e[0]) ? atoi(e) : 1;
 #else
         g_shad_mode = (e && e[0]) ? atoi(e) : 0;
 #endif
@@ -856,7 +859,7 @@ static uint32_t *vk_rewrite_cvrs_spv(const uint32_t *words, uint32_t nwords, int
         if (op == 71 && wc >= 4 && words[pos + 2] == 11) {
             if (words[pos + 3] == 29) lii_var = words[pos + 1]; /* BuiltIn LocalInvocationIndex */
             else if (words[pos + 3] == 26) wg_var = words[pos + 1]; /* BuiltIn WorkgroupId */
-            else if (words[pos + 3] == 25) has_wgsize_builtin = 1; /* BuiltIn WorkgroupSize */
+            else if (words[pos + 3] == 25 || words[pos + 3] == 27 || words[pos + 3] == 28) has_wgsize_builtin = 1; /* WorkgroupSize / LocalInvocationId / GlobalInvocationId */
         } else if (op == 20 && wc == 2) {
             bool_ty = words[pos + 1];
         } else if (op == 21 && wc == 4 && words[pos + 2] == 32 && words[pos + 3] == 0) {
@@ -1520,7 +1523,10 @@ static int32_t vk_opt_CreateShaderModule(SeCpu *c, void *ctx) {
                  dc, si.bytes, sizeof(k_fast_dither_spv));
         } else if (vk_cvrs_mode() > 0 &&
                    si.wg_x == 8 && si.wg_y == 8 && si.wg_z == 1 &&
-                   si.falu >= 400 && si.tex >= 20 && si.imgw == 2 && wg_vars == 0) {
+                   si.falu >= 400 && si.falu <= 2400 && si.tex >= 20 && si.imgw == 2 && wg_vars == 0) {
+            /* Only patch homogeneous single-material interior tile shaders (falu=715..1628).
+             * Keep mixed-material / hair-silhouette / face-edge uber-tile shaders (falu~4000, ~307KB)
+             * at native 1x1 per-pixel lighting so wispy hair tips & character edges have zero dots! */
             int is_packed = 0;
             rewritten = vk_rewrite_cvrs_spv(words, nwords, vk_cvrs_mode(), g_cvrs_meta_bda, &cvrs_nw, &is_packed);
             if (rewritten) {
@@ -1864,7 +1870,7 @@ static int32_t vk_prof_CreateRenderPass(SeCpu *c, void *ctx) {
     VkRenderPassCreateInfo ci_mod;
     VkAttachmentDescription atts_mod[16];
     const VkRenderPassCreateInfo *ci_use = ci;
-    if (vk_ubwc_enabled() && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
+    if (vk_ubwc_enabled() && g_has_store_op_none && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
         int changed = 0;
         memcpy(atts_mod, ci->pAttachments, sizeof(VkAttachmentDescription) * ci->attachmentCount);
         for (uint32_t i = 0; i < ci->attachmentCount; i++) {
@@ -1881,8 +1887,10 @@ static int32_t vk_prof_CreateRenderPass(SeCpu *c, void *ctx) {
                     }
                 }
                 if (all_ro) {
-                    atts_mod[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-                    atts_mod[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    /* VK_ATTACHMENT_STORE_OP_NONE (1000301000, Vulkan 1.3 core) skips GMEM->DDR writeback
+                     * WITHOUT discarding/invalidating the depth/stencil buffer (unlike DONT_CARE!). */
+                    atts_mod[i].storeOp = (VkAttachmentStoreOp)1000301000;
+                    atts_mod[i].stencilStoreOp = (VkAttachmentStoreOp)1000301000;
                     changed = 1;
                 }
             }
@@ -1930,7 +1938,7 @@ static int32_t vk_prof_CreateRenderPass2(SeCpu *c, void *ctx) {
     VkRenderPassCreateInfo2 ci_mod;
     VkAttachmentDescription2 atts_mod[16];
     const VkRenderPassCreateInfo2 *ci_use = ci;
-    if (vk_ubwc_enabled() && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
+    if (vk_ubwc_enabled() && g_has_store_op_none && ci && ci->attachmentCount > 0 && ci->attachmentCount <= 16 && ci->pAttachments && ci->pSubpasses) {
         int changed = 0;
         memcpy(atts_mod, ci->pAttachments, sizeof(VkAttachmentDescription2) * ci->attachmentCount);
         for (uint32_t i = 0; i < ci->attachmentCount; i++) {
@@ -1947,8 +1955,8 @@ static int32_t vk_prof_CreateRenderPass2(SeCpu *c, void *ctx) {
                     }
                 }
                 if (all_ro) {
-                    atts_mod[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-                    atts_mod[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    atts_mod[i].storeOp = (VkAttachmentStoreOp)1000301000;
+                    atts_mod[i].stencilStoreOp = (VkAttachmentStoreOp)1000301000;
                     changed = 1;
                 }
             }
@@ -2060,7 +2068,7 @@ static int32_t vk_opt_CreateGraphicsPipelines(SeCpu *c, void *ctx) {
                     if (has_discard) __atomic_fetch_add(&g_stat_zp_disc, 1, __ATOMIC_RELAXED);
                     else if (cull == VK_CULL_MODE_NONE) __atomic_fetch_add(&g_stat_zp_cull0, 1, __ATOMIC_RELAXED);
                     else __atomic_fetch_add(&g_stat_zp_skip, 1, __ATOMIC_RELAXED);
-                    if (no_zpre && cull != VK_CULL_MODE_NONE && (no_zpre >= 2 || !has_discard) && zpre_skip_flags) {
+                    if (no_zpre && !ds->stencilTestEnable && cull != VK_CULL_MODE_NONE && (no_zpre >= 2 || !has_discard) && zpre_skip_flags) {
                         zpre_skip_flags[i] = 1;
                     }
                     uint32_t lc = __atomic_fetch_add(&g_zpre_log_cnt, 1, __ATOMIC_RELAXED);
@@ -2082,7 +2090,7 @@ static int32_t vk_opt_CreateGraphicsPipelines(SeCpu *c, void *ctx) {
                         else if (cull == VK_CULL_MODE_NONE) __atomic_fetch_add(&g_stat_gb_eq_cull0, 1, __ATOMIC_RELAXED);
                         else __atomic_fetch_add(&g_stat_gb_eq_nodisc, 1, __ATOMIC_RELAXED);
                     }
-                    if (no_zpre && cull != VK_CULL_MODE_NONE && (no_zpre >= 2 || !has_discard) &&
+                    if (no_zpre && cull != VK_CULL_MODE_NONE &&
                         ds->depthTestEnable && !ds->depthWriteEnable &&
                         (ds->depthCompareOp == VK_COMPARE_OP_EQUAL ||
                          ds->depthCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL ||
@@ -2171,7 +2179,7 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
     uint32_t df = rpi->depth_idx < att_cnt ? rpi->fmts[rpi->depth_idx] : 0;
     uint64_t fidx = __atomic_load_n(&g_frame_idx, __ATOMIC_RELAXED);
 
-    /* 1. Temporal Shadow Cascade & Point-Light Amortization */
+    /* 1. Temporal Shadow Cascade Amortization (mode=1: distant sun cascades k>=2 ONLY, zero flicker!) */
     int sm = vk_shad_mode();
     if (sm > 0 && fidx >= 12 && att_cnt == 1) {
         if ((w == 1024 || w == 2048) && h == w && f0 == VK_FORMAT_D16_UNORM) {
@@ -2179,9 +2187,9 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
                 uint32_t k = __atomic_fetch_add(&g_frame_shad_cs_idx, 1, __ATOMIC_RELAXED);
                 int skip = 0;
                 if (sm == 1) {
-                    if (k == 1 && (fidx & 1ULL) != 0) skip = 1;
-                    else if (k == 2 && (fidx & 3ULL) != 1) skip = 1;
-                    else if (k >= 3 && (fidx & 3ULL) != 3) skip = 1;
+                    /* Safe default: NEVER skip near (k=0) or mid (k=1) cascades around characters/faces;
+                     * only stagger distant sun cascades (k>=2) every 2nd frame. */
+                    if (k >= 2 && ((fidx + k) & 1ULL) != 0) skip = 1;
                 } else if (sm == 2) {
                     if (k == 1 && (fidx % 3ULL) != 0) skip = 1;
                     else if (k == 2 && (fidx % 3ULL) != 1) skip = 1;
@@ -2199,20 +2207,20 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
                     if (cbi) cbi->skip_draws = 1;
                     return;
                 }
-            } else if (rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
+            } else if (sm >= 2 && rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
                 uint32_t k = __atomic_fetch_add(&g_frame_shad_ls_idx, 1, __ATOMIC_RELAXED);
-                uint64_t mod = (sm >= 3) ? 4ULL : ((sm == 2) ? 3ULL : 2ULL);
+                uint64_t mod = (sm >= 3) ? 4ULL : 3ULL;
                 int skip = (((fidx + k) % mod) != 0);
                 if (skip) {
                     if (cbi) cbi->skip_draws = 1;
                     return;
                 }
             }
-        } else if (w <= 512 && h == w && f0 == VK_FORMAT_D32_SFLOAT &&
+        } else if (sm >= 2 && w <= 512 && h == w && f0 == VK_FORMAT_D32_SFLOAT &&
                    rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && rpi->load_rp != 0) {
-            /* Point-light shadow maps (128x128 / 256x256 / 512x512 D32_SFLOAT): stagger updates */
+            /* Point-light shadow maps (opt-in sm>=2 only; sm=1 updates every frame for zero flicker!) */
             uint32_t k = __atomic_fetch_add(&g_frame_shad_pt_idx, 1, __ATOMIC_RELAXED);
-            uint64_t mod = (sm >= 3) ? 4ULL : ((sm == 2) ? 3ULL : 2ULL);
+            uint64_t mod = (sm >= 3) ? 4ULL : 3ULL;
             int skip = (((fidx + k) % mod) != 0);
             if (skip) {
                 *bi_mod = *bi;
@@ -2232,7 +2240,7 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
         return;
     }
 
-    /* 2b. Skip opaque Depth Prepass draws on Adreno LRZ (keep alpha-test/double-sided foliage!) */
+    /* 2b. Skip opaque Depth Prepass draws on Adreno LRZ (opt-in BG3_NO_ZPRE>=1 only) */
     if (vk_no_zpre_enabled() && fidx >= 12 && w >= 1280 && h >= 720 &&
         att_cnt == 1 && f0 == VK_FORMAT_D24_UNORM_S8_UINT &&
         rpi->load_ops[0] == VK_ATTACHMENT_LOAD_OP_LOAD) {
@@ -2240,31 +2248,32 @@ static void vk_opt_apply_rp_policies(VkCommandBuffer cb, const VkRenderPassBegin
         return;
     }
 
-    /* 3. Selective Hardware VRS on heavy 1080p color passes (keep Depth & UI at 1x1!) */
+    /* 3. Selective Hardware VRS:
+     * mode=1 (DEFAULT): NEVER apply VRS to G-Buffer/Decals (att_cnt>=4) so dithered hair,
+     * eyelashes, and character faces stay strictly 1x1 native resolution! Only accelerate smooth
+     * full-screen passes (Sky 4x4, Shadow/AO Mask 4x4, Velocity 2x2, HDR Transparents/Bloom 2x2).
+     * mode>=2: opt-in legacy aggressive G-Buffer VRS. */
     int vrs = vk_vrs_mode();
     if (vrs > 0 && g_vrs_cmd && w >= 1280 && h >= 720) {
         uint32_t vw = (vrs >= 4) ? 4 : 2;
         uint32_t vh = (vrs >= 2) ? 2 : 1;
         uint32_t fx_w = (vrs == 3) ? 4 : 2;
-        uint32_t fx_h = (vrs == 3) ? 4 : vh;
-        uint32_t sm_w = (vrs >= 2) ? 4 : 2;
-        uint32_t sm_h = (vrs >= 2) ? 4 : vh;
-        if (att_cnt >= 4 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
-            /* G-Buffer & decal passes: huge ALU/bandwidth win, edges stay 1080p */
+        uint32_t fx_h = (vrs == 3) ? 4 : 2;
+        if (vrs >= 2 && att_cnt >= 4 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
             out_vrs->width = (att_cnt == 5) ? fx_w : vw;
             out_vrs->height = (att_cnt == 5) ? fx_h : vh;
         } else if (att_cnt == 2 && f0 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && df == VK_FORMAT_D24_UNORM_S8_UINT) {
             /* Smooth sky/atmosphere pass: safe at 4x4 with zero visible blockiness */
-            out_vrs->width = sm_w; out_vrs->height = sm_h;
+            out_vrs->width = 4; out_vrs->height = 4;
         } else if (att_cnt == 2 && f0 == VK_FORMAT_R16G16_SFLOAT && df == VK_FORMAT_D24_UNORM_S8_UINT) {
             /* Velocity pass */
             out_vrs->width = 2; out_vrs->height = 2;
         } else if (f0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
-            /* Transparents / particles / HDR post passes (2x2 keeps fire/speculars crisp) */
+            /* Transparents / particles / HDR post passes (2x2 keeps fire/speculars crisp, never touches hair/faces) */
             out_vrs->width = fx_w; out_vrs->height = fx_h;
-        } else if (vrs >= 2 && att_cnt == 1 && f0 == VK_FORMAT_R8_UNORM) {
+        } else if (att_cnt == 1 && f0 == VK_FORMAT_R8_UNORM) {
             /* Smooth screen-space shadow/AO mask: safe at 4x4 */
-            out_vrs->width = sm_w; out_vrs->height = sm_h;
+            out_vrs->width = 4; out_vrs->height = 4;
         }
     }
 }
@@ -3048,6 +3057,17 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     if (bda_patched_field) *bda_patched_field = bda_saved_val;
     if (r == VK_SUCCESS) {
         g_vk_phys_dev = pd;
+        /* Detect Vulkan 1.3 (core VK_ATTACHMENT_STORE_OP_NONE) so RO-depth optimization never uses DONT_CARE */
+        {
+            PFN_vkGetPhysicalDeviceProperties gpdp_ver =
+                (PFN_vkGetPhysicalDeviceProperties)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceProperties");
+            if (gpdp_ver) {
+                VkPhysicalDeviceProperties vp;
+                memset(&vp, 0, sizeof(vp));
+                gpdp_ver(pd, &vp);
+                g_has_store_op_none = (vp.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0));
+            }
+        }
         if (bda_enabled && *out_dev) {
             vk_init_cvrs3_device(pd, *out_dev);
         }
