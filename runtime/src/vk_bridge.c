@@ -186,6 +186,13 @@ static int32_t vk_dir_vkWaitForFences(SeCpu *c) {
     uint64_t r = g_vkd_vkWaitForFences(SYSV_ARG0(c), SYSV_ARG1(c), SYSV_ARG2(c), SYSV_ARG3(c), SYSV_ARG4(c));
     uint64_t dt = vk_now_ns() - t0;
     if (dt > 50000ULL) __atomic_fetch_add(&g_vk_fence_acc_ns, dt, __ATOMIC_RELAXED);
+    if (__builtin_expect((int32_t)r < 0, 0)) {
+        static int logged_err = 0;
+        if (logged_err < 5) {
+            logged_err++;
+            LOGE("vkWaitForFences -> %d (dt=%.1fms)", (int)(int32_t)r, (double)dt / 1e6);
+        }
+    }
     return sysv_ret(c, r);
 }
 DEF_VK_DIR6(vkCmdDrawIndexed)
@@ -351,6 +358,10 @@ static int is_blocked_dev_ext(const char *name) {
     if (strcmp(name, "VK_KHR_shader_float16_int8") == 0) {
         const char *e = getenv("BG3_ALLOW_FP16");
         return !(e && e[0] == '1');
+    }
+    const char *blk = getenv("BG3_BLOCK_EXT");
+    if (blk && blk[0] && strstr(blk, name)) {
+        return 1;
     }
 #else
     (void)name;

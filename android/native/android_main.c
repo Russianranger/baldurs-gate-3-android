@@ -364,7 +364,7 @@ JNIEXPORT void JNICALL Java_ch_plum_bg3_Bg3Activity_nativeStart(
         if (plen > 0) {
             LOGI("debug.bg3.env=%s", prop_env);
             char *savep = NULL;
-            for (char *tok = strtok_r(prop_env, ";, ", &savep); tok; tok = strtok_r(NULL, ";, ", &savep)) {
+            for (char *tok = strtok_r(prop_env, "; ", &savep); tok; tok = strtok_r(NULL, "; ", &savep)) {
                 char *eq = strchr(tok, '=');
                 if (eq && eq > tok) {
                     *eq = '\0';

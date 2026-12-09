@@ -123,6 +123,10 @@ done
   -o "$OBJ_DIR/libbg3port.unstripped.so"
 "$STRIP" --strip-unneeded -o "$JNILIBS/libbg3port.so" "$OBJ_DIR/libbg3port.unstripped.so"
 
+if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
+  cp -f "$ROOT/third_party/turnip/libvulkan_turnip.so" "$JNILIBS/libvulkan_turnip.so"
+fi
+
 ls -lh "$JNILIBS"
 
 echo "== [6/6] Building Android APK via Gradle"

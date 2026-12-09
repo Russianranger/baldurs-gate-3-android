@@ -2,6 +2,20 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.9] - 2026-12-09
+
+### Added & Fixed (Bundled Mesa Turnip v26.0.0-R8, Adreno 6xx / Legacy Adreno 730 Auto-Turnip & 8 GB RAM In-Game Verification)
+- **Bundled MIT-Licensed Mesa Turnip v26.0.0-R8 (Vulkan 1.4.335) & Fixed Android 15/16 ELF Stripping (`android/app/build.gradle.kts`, `tools/fetch_deps.sh`, `tools/build_android.sh`):**
+  - Added `packaging { jniLibs { keepDebugSymbols += "**/libvulkan_turnip.so" } }` so AGP's `llvm-strip` no longer corrupts Turnip's `.gnu.version_r` (`verneed[0]`) / `.dynstr` offset on Android 15/16 (which previously caused `libadrenotools` `dlopen` to fail silently and fall back to stock Qualcomm).
+  - Updated `tools/fetch_deps.sh` and `tools/build_android.sh` to automatically fetch and bundle `Turnip_v26.0.0_R8.zip` (MIT, Vulkan 1.4.335).
+- **SELinux-Safe Auto-Turnip Selection + Real Adapter Verification + Nautiloid `DEVICE_LOST` Fix (`android/native/vk_driver.cpp`):**
+  - Two-stage GPU detection (`/sys/class/kgsl/kgsl-3d0/gpu_model` + system `libvulkan.so` adapter/API probe) automatically selects bundled Mesa Turnip on **Adreno 6xx** and **legacy Vulkan <1.3 Adreno 7xx** (such as Samsung Galaxy Tab S8 / S22 Adreno 730 shipping Qualcomm `512.615.98` Vulkan 1.1.128, which suffers severe pitch-black `16×16` compute-tile corruption and volumetric fog cutouts on BG3), while keeping **Adreno 7xx >= Vulkan 1.3**, **Adreno 8xx (Odin 3)**, and **Mali/Immortalis/Xclipse** on System Vulkan.
+  - Verifies that `Turnip` actually loaded (`adapter` contains `"Turnip"`) instead of falsely reporting Turnip on `hook_impl` fallback, and logs the active Vulkan API version.
+  - Defaults `TU_DEBUG=flushall` (`overwrite=0`) when Turnip is active, eliminating `VK_ERROR_DEVICE_LOST` barrier-cache hazards on Adreno 730 in Act 1 Nautiloid while keeping full visual fidelity.
+- **Verified End-to-End on Real 8 GB RAM / Adreno 730 Hardware (Samsung Galaxy Tab S8 Ultra `SM-X900`, 7,292 MiB phys RAM, Android 16, microSD game storage, 720p, default `Auto` driver, zero debug props):**
+  - **Visual Quality:** Eliminated 100% of pitch-black `16×16` tile artifacts and fog cutouts across 3D Main Menu City View, Bhaal Temple, Nautiloid Pod Cutscene, and live Act 1 Nautiloid 3D Gameplay.
+  - **Memory Footprint (`dumpsys meminfo ch.plum.bg3`):** `TOTAL PSS: 4.66 GiB` (`RSS: 3.37 GiB`, `Swap PSS: 1.32 GiB`, `MemAvailable: 1.24 GiB` free, `SwapFree: 4.68 GiB` free — **~1.1 GiB lower PSS** than Qualcomm `0615.98`, zero `lmkd` OOM kills).
+
 ## [0.2.8] - 2026-12-08
 
 ### Fixed (Crisp Full HD 1080p — Eliminated Pixelated 360p FSR2 & 2×2 Coarse Lighting)

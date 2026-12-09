@@ -3,12 +3,15 @@
 //   - BG3_VK_DRIVER=custom (+ BG3_VK_DRIVER_DIR, BG3_VK_DRIVER_LIB, optional BG3_VK_DRIVER_NAME)
 //   - BG3_VK_DRIVER=turnip (bundled libvulkan_turnip.so if present)
 //   - BG3_VK_DRIVER=system (stock Android libvulkan.so)
-//   - BG3_VK_DRIVER=auto   (System Vulkan by default; custom env overrides if explicitly set)
-// Any custom driver load or adapter-probe failure falls back safely to System Vulkan.
+//   - BG3_VK_DRIVER=auto   (Auto-select bundled Mesa Turnip on Adreno 6xx and legacy Vulkan <1.3
+//                           Adreno 7xx such as Adreno 730 on Qualcomm 512.615; System Vulkan on
+//                           Adreno 7xx >=1.3, Adreno 8xx, and Mali/Immortalis/Xclipse)
+// Any custom driver load, hook fallback, or adapter-probe failure falls back safely to System Vulkan.
 #include <android/log.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,7 +50,11 @@ static void recordSummary(const char* fmt, const char* a = "", const char* b = "
     }
 }
 
-static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr) {
+static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr,
+                                        uint32_t* outVendorId = nullptr,
+                                        uint32_t* outApiVersion = nullptr) {
+    if (outVendorId) *outVendorId = 0;
+    if (outApiVersion) *outApiVersion = 0;
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipaRaw);
     if (!gipa) return false;
     auto createInst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -65,17 +72,61 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
     auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
     uint32_t count = 0;
     bool ok = enumDevs && enumDevs(inst, &count, nullptr) == VK_SUCCESS && count > 0;
-    if (ok && outName && getProps) {
+    if (ok && getProps && (outName || outVendorId || outApiVersion)) {
         VkPhysicalDevice dev = VK_NULL_HANDLE;
         uint32_t one = 1;
         if (enumDevs(inst, &one, &dev) == VK_SUCCESS && dev != VK_NULL_HANDLE) {
             VkPhysicalDeviceProperties props{};
             getProps(dev, &props);
-            *outName = props.deviceName;
+            if (outName) *outName = props.deviceName;
+            if (outVendorId) *outVendorId = props.vendorID;
+            if (outApiVersion) *outApiVersion = props.apiVersion;
         }
     }
     if (destroyInst) destroyInst(inst, nullptr);
     return ok;
+}
+
+static std::string readKgslModel() {
+    FILE* fp = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r");
+    if (!fp) return {};
+    char buf[128]{};
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+    std::fclose(fp);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
+    return std::string(buf, n);
+}
+
+static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiVersion) {
+    if (outVendorId) *outVendorId = 0;
+    if (outApiVersion) *outApiVersion = 0;
+    void* sysVk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!sysVk) return {};
+    void* gipa = dlsym(sysVk, "vkGetInstanceProcAddr");
+    std::string name;
+    if (gipa) probeVulkanDriverHasAdapter(gipa, &name, outVendorId, outApiVersion);
+    dlclose(sysVk);
+    return name;
+}
+
+static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId, uint32_t sysApiVersion) {
+    if (vendorId != 0 && vendorId != 0x5143) return false; // 0x5143 = Qualcomm
+    std::string lower;
+    lower.reserve(raw.size());
+    for (char c : raw) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    size_t pos = lower.find("adreno");
+    if (pos == std::string::npos) return false;
+    pos += 6;
+    while (pos < lower.size() && !std::isdigit(static_cast<unsigned char>(lower[pos]))) ++pos;
+    if (pos >= lower.size()) return false;
+    if (lower[pos] == '6') return true; // Adreno 6xx: always Auto-Turnip
+    /* Adreno 7xx shipping legacy Vulkan < 1.3 (e.g. Samsung Tab S8 / S22 Adreno 730 on Qualcomm
+     * 512.615.98 Vulkan 1.1.128) suffers black 8x8 tile corruption on stock Qualcomm driver;
+     * bundled Mesa Turnip provides Vulkan 1.4+ and clean rendering. Adreno 7xx >= 1.3 and 8xx
+     * (e.g. Odin 3 Adreno 830) stay on System Vulkan. */
+    if (lower[pos] == '7' && sysApiVersion > 0 && sysApiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0))
+        return true;
+    return false;
 }
 
 static void* openSystemVulkan(void** outGipa, void** outGdpa, std::string* outGpu) {
@@ -149,6 +200,7 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
 
     std::string drvDir, drvLib, label;
     bool tryCustom = false;
+    bool expectTurnip = false;
     if (std::strcmp(mode, "custom") == 0) {
         if (extDir && *extDir && extLib && *extLib) {
             drvDir = extDir;
@@ -168,6 +220,7 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
             drvLib = "libvulkan_turnip.so";
             label = "Mesa Turnip (bundled)";
             tryCustom = true;
+            expectTurnip = true;
         } else {
             std::string gpu;
             void* sys = openSystemVulkan(outGipa, outGdpa, &gpu);
@@ -179,6 +232,22 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
         drvLib = extLib;
         label = (extName && *extName) ? extName : drvLib;
         tryCustom = true;
+    } else {
+        /* auto mode: SELinux-safe two-stage GPU detection (kgsl + system Vulkan probe) */
+        std::string bundled = hooks + "libvulkan_turnip.so";
+        if (!hooks.empty() && access(bundled.c_str(), R_OK) == 0) {
+            uint32_t vendorId = 0, sysApiVersion = 0;
+            std::string detectedGpu = readKgslModel();
+            std::string vkGpu = querySystemVulkanGpu(&vendorId, &sysApiVersion);
+            if (detectedGpu.empty()) detectedGpu = vkGpu;
+            if (isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion)) {
+                drvDir = hooks;
+                drvLib = "libvulkan_turnip.so";
+                label = "Mesa Turnip (auto)";
+                tryCustom = true;
+                expectTurnip = true;
+            }
+        }
     }
 
     if (tryCustom) {
@@ -189,6 +258,11 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
             void* sys = openSystemVulkan(outGipa, outGdpa, &gpu);
             recordSummary("Vulkan driver: System fallback (driver file missing: %s, gpu='%s')", fullPath.c_str(), gpu.c_str());
             return sys;
+        }
+        if (expectTurnip) {
+            /* Prevent Mesa Turnip barrier-cache hazard (VK_ERROR_DEVICE_LOST in Act 1 Nautiloid
+             * on Adreno 730) without overriding an explicit user/debug TU_DEBUG setting. */
+            setenv("TU_DEBUG", "flushall", 0);
         }
         std::string loader;
         void* h = openCustomVulkanLib(tempDir.c_str(), hooks, drvDir, drvLib, fullPath, &loader);
@@ -201,14 +275,31 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
                 gdpa = reinterpret_cast<void*>(fn(VK_NULL_HANDLE, "vkGetDeviceProcAddr"));
             }
             std::string adapterName;
-            if (gipa && probeVulkanDriverHasAdapter(gipa, &adapterName)) {
+            uint32_t drvApiVersion = 0;
+            if (gipa && probeVulkanDriverHasAdapter(gipa, &adapterName, nullptr, &drvApiVersion)) {
+                if (expectTurnip) {
+                    std::string lower;
+                    lower.reserve(adapterName.size());
+                    for (char c : adapterName) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                    if (lower.find("turnip") == std::string::npos) {
+                        dlclose(h);
+                        std::string gpu;
+                        void* sys = openSystemVulkan(outGipa, outGdpa, &gpu);
+                        recordSummary("Vulkan driver: System fallback (Turnip hook fell back to '%s', gpu='%s')",
+                            adapterName.empty() ? drvLib.c_str() : adapterName.c_str(), gpu.c_str());
+                        return sys;
+                    }
+                }
                 if (outGipa) *outGipa = gipa;
                 if (outGdpa) *outGdpa = gdpa;
-                recordSummary("Vulkan driver: Custom '%s' (adapter='%s', loader=%s, path='%s')",
+                char apiStr[32];
+                std::snprintf(apiStr, sizeof(apiStr), "%u.%u.%u",
+                    VK_VERSION_MAJOR(drvApiVersion), VK_VERSION_MINOR(drvApiVersion), VK_VERSION_PATCH(drvApiVersion));
+                recordSummary("Vulkan driver: Custom '%s' (adapter='%s', api=%s, loader=%s)",
                     label.c_str(),
                     adapterName.empty() ? drvLib.c_str() : adapterName.c_str(),
-                    loader.c_str(),
-                    fullPath.c_str());
+                    apiStr,
+                    loader.c_str());
                 return h;
             }
             dlclose(h);
