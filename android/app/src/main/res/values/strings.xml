@@ -8,9 +8,13 @@
     <string name="btn_import_pack">Choose Data Pack (ZIP)</string>
     <string name="btn_clear_jit_cache">Clear JIT Cache (%1$s)</string>
     <string name="res_label">Render resolution cap:</string>
-    <string name="res_720p">720p (1280×720 · fastest)</string>
-    <string name="res_900p">900p (1600×900 · balanced)</string>
-    <string name="res_1080p">1080p (1920×1080 · sharp)</string>
+    <string name="res_720p">720p (fastest)</string>
+    <string name="res_900p">900p (balanced)</string>
+    <string name="res_1080p">1080p (sharp)</string>
+    <string name="btn_aspect_mode">Display: %1$s</string>
+    <string name="aspect_native">Native Screen (No Black Bars)</string>
+    <string name="aspect_stretch">16:9 Stretch (Full Screen)</string>
+    <string name="aspect_fit">16:9 Fit (Letterbox)</string>
     <string name="status_data_found">Game data found (%1$d .pak files, %2$.1f GB).</string>
     <string name="status_no_data">No game data yet. Import your Linux/Steam Deck PC installation of Baldur\'s Gate 3.</string>
     <string name="status_jit_cache_cleared">JIT code cache cleared. Functions will recompile cleanly on next launch.</string>

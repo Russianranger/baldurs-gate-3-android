@@ -5,7 +5,9 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -44,6 +46,11 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
         hideSystemUi();
 
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
@@ -63,9 +70,21 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         }
         int preset = prefs.getInt(Launcher.PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
         int mode = prefs.getInt(Launcher.PREF_RES_MODE, 0);
-        if (mode == 2) { maxW = 1920; maxH = 1080; }
-        else if (mode == 1) { maxW = 1600; maxH = 900; }
-        else { maxW = 1280; maxH = 720; }
+        int aspectMode = prefs.getInt(Launcher.PREF_ASPECT_MODE, 0); // 0=native, 1=stretch 16:9, 2=fit 16:9
+        DisplayMetrics dm = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int dispW = Math.max(dm.widthPixels, dm.heightPixels);
+        int dispH = Math.max(1, Math.min(dm.widthPixels, dm.heightPixels));
+        if (mode == 2) { maxH = 1080; }
+        else if (mode == 1) { maxH = 900; }
+        else { maxH = 720; }
+        if (aspectMode == 0) {
+            // Native screen aspect ratio (no black bars, no stretching; clamped safely to [5:4..21:9] & mult of 16)
+            float ratio = Math.max(1.25f, Math.min(2.40f, (float) dispW / (float) dispH));
+            maxW = Math.max(640, ((Math.round(maxH * ratio) + 8) / 16) * 16);
+        } else {
+            maxW = (mode == 2) ? 1920 : (mode == 1 ? 1600 : 1280);
+        }
 
         SaveManager.applyPerformancePreset(this, preset, maxW, maxH);
         nativeSetEnv("BG3_PRESENT_MODE", "fifo");
@@ -82,8 +101,24 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         surfaceView.getHolder().setFixedSize(maxW, maxH);
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener((v, ev) -> handleTouchMouse(v, ev));
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams svLp;
+        if (aspectMode == 2) {
+            // 16:9 Fit (Letterbox / Pillarbox without distortion)
+            float targetRatio = 16.0f / 9.0f;
+            float dispRatio = (float) dispW / (float) dispH;
+            int fitW = dispW;
+            int fitH = dispH;
+            if (dispRatio > targetRatio) {
+                fitW = Math.round(dispH * targetRatio);
+            } else {
+                fitH = Math.round(dispW / targetRatio);
+            }
+            svLp = new FrameLayout.LayoutParams(fitW, fitH, Gravity.CENTER);
+        } else {
+            svLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        root.addView(surfaceView, svLp);
 
         padView = new PadView(this);
         if (hasPhysicalGamepad()) {

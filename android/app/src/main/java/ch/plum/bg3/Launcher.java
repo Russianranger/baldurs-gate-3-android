@@ -24,6 +24,7 @@ import java.util.Locale;
 public class Launcher extends Activity {
     public static final String PREFS = "bg3_prefs";
     public static final String PREF_RES_MODE = "res_mode"; // 0=720p, 1=900p, 2=1080p
+    public static final String PREF_ASPECT_MODE = "aspect_mode"; // 0=native_fullscreen, 1=stretch_16_9, 2=fit_16_9
     public static final String PREF_PERF_PRESET = "perf_preset"; // 0=60fps, 1=balanced, 2=custom, 3=native_no_fsr
     private static final int REQ_FOLDER = 1001;
     private static final int REQ_ZIP = 1002;
@@ -38,6 +39,7 @@ public class Launcher extends Activity {
     private Button importFolderBtn;
     private Button importPackBtn;
     private Button clearCacheBtn;
+    private Button aspectBtn;
     private Button presetBtn;
     private Button importSaveBtn;
     private Button exportSaveBtn;
@@ -273,6 +275,10 @@ public class Launcher extends Activity {
         presetBtn.setOnClickListener(v -> cyclePerfPreset());
         perfRow.addView(presetBtn);
 
+        aspectBtn = makeButton("", "#263244");
+        aspectBtn.setOnClickListener(v -> cycleAspectMode());
+        perfRow.addView(aspectBtn);
+
         importSaveBtn = makeButton(getString(R.string.btn_import_save), "#2B2936");
         importSaveBtn.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -298,6 +304,7 @@ public class Launcher extends Activity {
 
         updateDriverControls();
         updatePresetButton();
+        updateAspectButton();
 
         helpView = new TextView(this);
         helpView.setTextColor(Color.parseColor("#9A938A"));
@@ -361,6 +368,23 @@ public class Launcher extends Activity {
         presetBtn.setText(getString(R.string.btn_perf_preset, label));
     }
 
+    private void updateAspectButton() {
+        if (aspectBtn == null) return;
+        int a = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_ASPECT_MODE, 0);
+        String label;
+        if (a == 1) label = getString(R.string.aspect_stretch);
+        else if (a == 2) label = getString(R.string.aspect_fit);
+        else label = getString(R.string.aspect_native);
+        aspectBtn.setText(getString(R.string.btn_aspect_mode, label));
+    }
+
+    private void cycleAspectMode() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int cur = prefs.getInt(PREF_ASPECT_MODE, 0);
+        prefs.edit().putInt(PREF_ASPECT_MODE, (cur + 1) % 3).apply();
+        updateAspectButton();
+    }
+
     private void cyclePerfPreset() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         int cur = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
@@ -409,6 +433,8 @@ public class Launcher extends Activity {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         int resMode = prefs.getInt(PREF_RES_MODE, 0);
         String resStr = resMode == 2 ? "1080p" : (resMode == 1 ? "900p" : "720p");
+        int aspectMode = prefs.getInt(PREF_ASPECT_MODE, 0);
+        String aspectStr = aspectMode == 1 ? "16:9 Stretch" : (aspectMode == 2 ? "16:9 Fit" : "Native Screen");
         int preset = prefs.getInt(PREF_PERF_PRESET, SaveManager.PRESET_PERF_60);
         String presetStr = preset == SaveManager.PRESET_NATIVE_NO_FSR ? "Native (No FSR)"
                 : (preset == SaveManager.PRESET_BALANCED ? "Balanced"
@@ -422,7 +448,7 @@ public class Launcher extends Activity {
                 .append(" (Android ").append(android.os.Build.VERSION.RELEASE)
                 .append(", SDK ").append(android.os.Build.VERSION.SDK_INT)
                 .append(", ABI ").append(abi).append(")\n");
-        sb.append("Settings: res=").append(resStr).append(" | preset=").append(presetStr).append('\n');
+        sb.append("Settings: res=").append(resStr).append(" | aspect=").append(aspectStr).append(" | preset=").append(presetStr).append('\n');
         sb.append("Vulkan Driver Config: ").append(customDrivers.getMode()).append(" | Custom: ").append(customInfo).append('\n');
         sb.append("Vulkan Driver Last Active: ").append(lastNative).append('\n');
         if (!crash.isEmpty()) sb.append("Last Crash: ").append(crash).append('\n');

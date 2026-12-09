@@ -2,6 +2,15 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.10] - 2026-12-09
+
+### Added (Non-16:9 Aspect Ratio, Fullscreen Cutout & Scaling/Stretch Options — Issue #1)
+- **Display Aspect / Scaling Mode Selector in Launcher (`Launcher.java`, `Bg3Activity.java`, EN+DE localized):**
+  - **Native Screen (No Black Bars)** *(default)*: Dynamically computes the render width from the device's real landscape display aspect ratio (clamped safely to `5:4..21:9` and aligned to multiples of 16, e.g. `1600×720` / `2400×1080` on 20:9 phones, `1152×720` / `1728×1080` on 16:10 tablets, `960×720` on 4:3/foldables) so BG3 renders edge-to-edge with zero black bars and zero distortion.
+  - **16:9 Stretch (Full Screen)**: Renders at standard 16:9 (`1280×720` / `1600×900` / `1920×1080`) and stretches full-screen with zero black bars and lowest GPU pixel count.
+  - **16:9 Fit (Letterbox)**: Centers a true 16:9 viewport without stretching on non-16:9 screens.
+- **Full Edge-to-Edge Cutout Support (`Bg3Activity.java`):** Enabled `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES` so phones/tablets with camera cutouts no longer show a black bar on the short edge.
+
 ## [0.2.9] - 2026-12-09
 
 ### Added & Fixed (Bundled Mesa Turnip v26.0.0-R8, Adreno 6xx / Legacy Adreno 730 Auto-Turnip & 8 GB RAM In-Game Verification)
