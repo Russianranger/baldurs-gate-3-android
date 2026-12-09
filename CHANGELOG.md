@@ -2,6 +2,18 @@
 
 All notable changes to **Baldur's Gate 3 for Android (Clean-Room Lazy JIT & Self-Build AOT)** will be documented in this file.
 
+## [0.2.11] - 2026-12-09
+
+### Fixed (Eliminated 1080p 2×1 Horizontal Pixel Doubling, Unresolved 2×2 Foliage Dither & Off-by-One FSR 2.2 Presets)
+- **Fixed Inverted `BG3_FAST_DITHER` Compute Shader Replacement & Restored Native BG3 Dither Resolve (`runtime/src/vk_bridge.c`, `Bg3Activity.java`):**
+  - The Android default `BG3_FAST_DITHER=1` replacement shader (`k_fast_dither_spv`) used `OpIEqual` (`0x00aa`) instead of `OpINotEqual` (`0x00ab`) when testing G-Buffer dither flag bit 4 `(src_flags.y >> 4) & 1`.
+  - As a result, **every normal solid pixel** (statues, characters, buildings, ships, water) had its horizontal neighbor pairs `(2k, y)` and `(2k+1, y)` averaged 50/50 — halving effective horizontal sharpness into visible `2×1` blocks — while **dithered foliage & leaves** bypassed resolve entirely, leaving raw `2×2` checkerboard Bayer blocks on trees and hair.
+  - Defaulted `BG3_FAST_DITHER=0` so BG3 runs its exact native `16×16` shared-memory dither-resolve shader (100% 1:1 native pixel sharpness + proper 2×2 foliage/hair resolve), and fixed the inverted opcode in `k_fast_dither_spv` for opt-in use.
+- **Fixed Off-by-One `FSR2Mode` Enum Indices & Added `UpscaleSharpness` (`SaveManager.java`):**
+  - BG3's Patch 8 `EFSR2Mode` ratio table maps `0 = Quality (1.5× / 67%)`, `1 = Balanced (1.7× / 59%)`, `2 = Performance (2.0× / 50%)`, `3 = Ultra Performance (3.0× / 33%)`, and `4 = Ultra Quality (1.2× / 83%)`.
+  - Previously `60 FPS Performance` wrote `1` (Balanced `1129×635`) on `>9.5 GB` devices and `2` (Performance `50%`) on 8 GB devices, `Balanced` wrote `0` (Quality) instead of `4` (Ultra Quality `1600×900`), and `UpscaleSharpness` was never set (leaving FSR 2.2 RCAS sharpening at 0.0).
+  - Updated `60 FPS Performance` to true **FSR 2.2 Quality (`0`, 67%)** on `>9.5 GB` / 900p–1080p (`1` Balanced on 8 GB / 720p) + `UpscaleSharpness = 0.65`, and `Balanced` to true **FSR 2.2 Ultra Quality (`4`, 83%)** + `UpscaleSharpness = 0.55`.
+
 ## [0.2.10] - 2026-12-09
 
 ### Added (Non-16:9 Aspect Ratio, Fullscreen Cutout & Scaling/Stretch Options — Issue #1)

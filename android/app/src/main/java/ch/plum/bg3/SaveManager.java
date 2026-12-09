@@ -110,9 +110,10 @@ public final class SaveManager {
 
         if (preset == PRESET_PERF_60) {
             // Crisp 60-FPS handheld preset (BG3 Patch 8 uses inverted quality indices: 0=High, 2/3=Low).
-            // Never use FSR2 Ultra Performance (3 = 33% / 360p at 1080p): use FSR 2.2 Quality (1 = 67%,
-            // 1280x720 internal at 1080p) on >9.5 GB devices and Balanced (2 = 59%) on 8 GB / 720p,
-            // paired with FidelityFX CAS sharpening and native 1x1 lighting (BG3_CVRS=0).
+            // Exact BG3 EFSR2Mode ratio table (bin/bg3): 0=Quality (1.5x / 67%), 1=Balanced (1.7x / 59%),
+            // 2=Performance (2.0x / 50%), 3=Ultra Performance (3.0x / 33%), 4=Ultra Quality (1.2x / 83%).
+            // Use FSR 2.2 Quality (0 = 67%, 1280x720 internal at 1080p) on >9.5 GB devices and
+            // Balanced (1 = 59%) on 8 GB / 720p, paired with FSR2 RCAS UpscaleSharpness (0.65).
             putStr(entries, "CurrentSettings", "Custom");
             putInt(entries, "DynamicCrowds", 0);
             putInt(entries, "AnimationLODDetail", lowRam ? 2 : 1);
@@ -132,14 +133,15 @@ public final class SaveManager {
             putInt(entries, "BloomEnabled", 1);
             putInt(entries, "GodRaysEnabled", 0);
             putInt(entries, "AntiAliasing", 0);         // FSR 2.2 handles temporal AA
-            putInt(entries, "CASEnabled", 1);
+            putInt(entries, "CASEnabled", 0);
             putFloat(entries, "CASSharpness", 0.65f);
+            putFloat(entries, "UpscaleSharpness", 0.65f);
             putInt(entries, "TripleBuffering", 0);
             putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", (!lowRam && maxW >= 1600) ? 1 : 2); // 1=Quality (67%), 2=Balanced (59%)
+            putInt(entries, "FSR2Mode", (!lowRam && maxW >= 1600) ? 0 : 1); // 0=Quality (67%), 1=Balanced (59%)
         } else if (preset == PRESET_NATIVE_NO_FSR) {
             // 100% Native resolution (no FSR) sharp preset: High textures + 16x AF on >9.5 GB devices,
-            // TAA + FidelityFX CAS sharpening (zero jaggies, zero 2x2 coarse lighting).
+            // TAA + FidelityFX CAS sharpening (zero jaggies, native 1x1 lighting & native dither resolve).
             putStr(entries, "CurrentSettings", "Custom");
             putInt(entries, "DynamicCrowds", 0);
             putInt(entries, "AnimationLODDetail", 1);
@@ -160,11 +162,11 @@ public final class SaveManager {
             putInt(entries, "GodRaysEnabled", 0);
             putInt(entries, "AntiAliasing", 2);         // TAA (smooth edges, no pixel shimmer)
             putInt(entries, "CASEnabled", 1);
-            putFloat(entries, "CASSharpness", 0.65f);
+            putFloat(entries, "CASSharpness", 0.55f);
             putInt(entries, "TripleBuffering", 0);
             putInt(entries, "ResolutionUpscaleType", 0); // 100% Native resolution, no FSR upscaling
         } else if (preset == PRESET_BALANCED) {
-            // High-detail balanced preset: FSR 2.2 Ultra Quality (0 = 77% = 1478x832 at 1080p) + CAS.
+            // High-detail balanced preset: FSR 2.2 Ultra Quality (4 = 1.2x / 83% = 1600x900 at 1080p) + RCAS.
             putStr(entries, "CurrentSettings", "Medium");
             putInt(entries, "DynamicCrowds", 0);
             putInt(entries, "AnimationLODDetail", lowRam ? 1 : 0);
@@ -183,11 +185,12 @@ public final class SaveManager {
             putInt(entries, "SSSS", 0);
             putInt(entries, "BloomEnabled", 1);
             putInt(entries, "AntiAliasing", 0);         // FSR 2.2 handles temporal AA
-            putInt(entries, "CASEnabled", 1);
-            putFloat(entries, "CASSharpness", 0.65f);
+            putInt(entries, "CASEnabled", 0);
+            putFloat(entries, "CASSharpness", 0.55f);
+            putFloat(entries, "UpscaleSharpness", 0.55f);
             putInt(entries, "TripleBuffering", 0);
             putInt(entries, "ResolutionUpscaleType", 2); // FSR 2.2
-            putInt(entries, "FSR2Mode", 0);              // Ultra Quality (77%)
+            putInt(entries, "FSR2Mode", 4);              // 4=Ultra Quality (83% / 1.2x)
         }
 
         StringBuilder sb = new StringBuilder(4096);

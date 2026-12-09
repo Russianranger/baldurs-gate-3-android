@@ -554,7 +554,7 @@ static uint64_t g_pf_zpre_skip = 0, g_pf_zpre_kept = 0;
 static uint32_t g_stat_zp_skip = 0, g_stat_zp_disc = 0, g_stat_zp_cull0 = 0;
 static uint32_t g_stat_gb_eq_nodisc = 0, g_stat_gb_eq_disc = 0, g_stat_gb_eq_cull0 = 0, g_stat_gb_w1 = 0;
 static int g_cvrs_mode = -1;     /* BG3_CVRS: 0=off (default=0 for native 1x1 sharp lighting), 1=2x1, 2=2x2, 3=Wave64 4-tile packed 2x2 */
-static int g_fast_dither = -1;   /* BG3_FAST_DITHER: 0=off, 1=clean-room zero-shared-mem 2-tap dither resolve (Android default=1) */
+static int g_fast_dither = -1;   /* BG3_FAST_DITHER: 0=off (native BG3 16x16 dither resolve), 1=opt-in 2-tap horizontal resolve */
 static int g_fp16_mode = -1;     /* BG3_FP16: 0=off, 1=fragment RelaxedPrecision, 2=fragment+compute */
 static uint32_t g_cvrs_patched = 0;
 static uint32_t g_cvrs_sg_fallback = 0;
@@ -584,11 +584,9 @@ static inline int vk_fp16_mode(void) {
 static inline int vk_fast_dither_enabled(void) {
     if (g_fast_dither < 0) {
         const char *e = getenv("BG3_FAST_DITHER");
-#ifdef __ANDROID__
-        g_fast_dither = (e && e[0]) ? atoi(e) : 1;
-#else
+        /* Default OFF (0): keep BG3's native 16x16 shared-memory dither-resolve shader so
+         * solid surfaces stay 100% 1:1 native sharpness and 2x2 dithered foliage resolves cleanly. */
         g_fast_dither = (e && e[0] == '1') ? 1 : 0;
-#endif
     }
     return g_fast_dither;
 }
@@ -649,7 +647,7 @@ static const uint32_t k_fast_dither_spv[565] = {
     0x0000003fu, 0x0000003cu, 0x00000035u, 0x00000002u, 0x0000003eu, 0x0004003du, 0x00000041u, 0x00000044u,
     0x00000043u, 0x0007005fu, 0x00000046u, 0x00000047u, 0x00000044u, 0x00000035u, 0x00000002u, 0x0000003eu,
     0x00050051u, 0x00000006u, 0x00000048u, 0x00000047u, 0x00000001u, 0x000500c2u, 0x00000006u, 0x0000004bu,
-    0x00000048u, 0x0000004au, 0x000500c7u, 0x00000006u, 0x0000004cu, 0x0000004bu, 0x00000027u, 0x000500aau,
+    0x00000048u, 0x0000004au, 0x000500c7u, 0x00000006u, 0x0000004cu, 0x0000004bu, 0x00000027u, 0x000500abu,
     0x0000001au, 0x0000004du, 0x0000004cu, 0x0000001bu, 0x000300f7u, 0x0000004fu, 0x00000000u, 0x000400fau,
     0x0000004du, 0x0000004eu, 0x0000004fu, 0x000200f8u, 0x0000004eu, 0x000500c6u, 0x00000006u, 0x00000053u,
     0x0000001eu, 0x00000027u, 0x00060041u, 0x00000020u, 0x00000054u, 0x00000013u, 0x00000015u, 0x0000001bu,

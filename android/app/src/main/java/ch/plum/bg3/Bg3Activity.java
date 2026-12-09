@@ -89,6 +89,7 @@ public class Bg3Activity extends Activity implements SurfaceHolder.Callback {
         SaveManager.applyPerformancePreset(this, preset, maxW, maxH);
         nativeSetEnv("BG3_PRESENT_MODE", "fifo");
         nativeSetEnv("BG3_CVRS", "0");
+        nativeSetEnv("BG3_FAST_DITHER", "0");
         nativeSetEnv("BG3_FPS_CAP", preset == SaveManager.PRESET_CUSTOM ? "0" : "60");
         nativeSetEnv("BG3_STEAMDECK", preset == SaveManager.PRESET_CUSTOM ? "1" : "0");
         targetRefreshHz = (preset == SaveManager.PRESET_CUSTOM) ? 120f : 60f;
