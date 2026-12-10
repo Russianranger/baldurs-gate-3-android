@@ -40,6 +40,9 @@
     <string name="drv_mode_custom_none">Benutzerdefiniert (keiner)</string>
     <string name="btn_import_driver">Treiber importieren (.zip/.so)</string>
     <string name="btn_remove_driver">Entfernen (%1$s)</string>
+    <string name="btn_swap_rb">Blaustich-Fix (R↔B): %1$s</string>
+    <string name="state_on">An</string>
+    <string name="state_off">Aus</string>
     <string name="drv_importing">Benutzerdefinierter Vulkan-Treiber wird importiert …</string>
     <string name="drv_imported">Benutzerdefinierter Vulkan-Treiber importiert: %1$s</string>
     <string name="drv_removed">Benutzerdefinierter Vulkan-Treiber entfernt (zurück auf Auto).</string>

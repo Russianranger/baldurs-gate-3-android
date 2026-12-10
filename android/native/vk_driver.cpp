@@ -52,9 +52,13 @@ static void recordSummary(const char* fmt, const char* a = "", const char* b = "
 
 static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr,
                                         uint32_t* outVendorId = nullptr,
-                                        uint32_t* outApiVersion = nullptr) {
+                                        uint32_t* outApiVersion = nullptr,
+                                        uint32_t* outDriverId = nullptr,
+                                        std::string* outDriverName = nullptr) {
     if (outVendorId) *outVendorId = 0;
     if (outApiVersion) *outApiVersion = 0;
+    if (outDriverId) *outDriverId = 0;
+    if (outDriverName) outDriverName->clear();
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipaRaw);
     if (!gipa) return false;
     auto createInst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -69,10 +73,14 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
     if (createInst(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return false;
     auto enumDevs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
     auto getProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties"));
+    auto getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(inst, "vkGetPhysicalDeviceProperties2"));
+    if (!getProps2) {
+        getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(inst, "vkGetPhysicalDeviceProperties2KHR"));
+    }
     auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
     uint32_t count = 0;
     bool ok = enumDevs && enumDevs(inst, &count, nullptr) == VK_SUCCESS && count > 0;
-    if (ok && getProps && (outName || outVendorId || outApiVersion)) {
+    if (ok && getProps && (outName || outVendorId || outApiVersion || outDriverId || outDriverName)) {
         VkPhysicalDevice dev = VK_NULL_HANDLE;
         uint32_t one = 1;
         if (enumDevs(inst, &one, &dev) == VK_SUCCESS && dev != VK_NULL_HANDLE) {
@@ -81,6 +89,19 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
             if (outName) *outName = props.deviceName;
             if (outVendorId) *outVendorId = props.vendorID;
             if (outApiVersion) *outApiVersion = props.apiVersion;
+            if (getProps2 && (outDriverId || outDriverName) &&
+                props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+                VkPhysicalDeviceDriverProperties drvProps{};
+                drvProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+                VkPhysicalDeviceProperties2 props2{};
+                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                props2.pNext = &drvProps;
+                getProps2(dev, &props2);
+                if (outDriverId) *outDriverId = static_cast<uint32_t>(drvProps.driverID);
+                if (outDriverName && drvProps.driverName[0]) {
+                    *outDriverName = drvProps.driverName;
+                }
+            }
         }
     }
     if (destroyInst) destroyInst(inst, nullptr);
@@ -259,9 +280,18 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
             recordSummary("Vulkan driver: System fallback (driver file missing: %s, gpu='%s')", fullPath.c_str(), gpu.c_str());
             return sys;
         }
-        if (expectTurnip) {
+        bool looksLikeTurnip = expectTurnip;
+        if (!looksLikeTurnip) {
+            std::string hay = label + " " + drvLib;
+            for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (hay.find("turnip") != std::string::npos || hay.find("freedreno") != std::string::npos ||
+                hay.find("ad07xx") != std::string::npos || hay.find("ad06xx") != std::string::npos) {
+                looksLikeTurnip = true;
+            }
+        }
+        if (looksLikeTurnip) {
             /* Prevent Mesa Turnip barrier-cache hazard (VK_ERROR_DEVICE_LOST in Act 1 Nautiloid
-             * on Adreno 730) without overriding an explicit user/debug TU_DEBUG setting. */
+             * on Adreno 730/740) without overriding an explicit user/debug TU_DEBUG setting. */
             setenv("TU_DEBUG", "flushall", 0);
         }
         std::string loader;
@@ -275,26 +305,39 @@ extern "C" void* bg3_vk_open_driver(void** outGipa, void** outGdpa) {
                 gdpa = reinterpret_cast<void*>(fn(VK_NULL_HANDLE, "vkGetDeviceProcAddr"));
             }
             std::string adapterName;
+            std::string drvName;
             uint32_t drvApiVersion = 0;
-            if (gipa && probeVulkanDriverHasAdapter(gipa, &adapterName, nullptr, &drvApiVersion)) {
+            uint32_t drvId = 0;
+            if (gipa && probeVulkanDriverHasAdapter(gipa, &adapterName, nullptr, &drvApiVersion, &drvId, &drvName)) {
                 if (expectTurnip) {
-                    std::string lower;
-                    lower.reserve(adapterName.size());
-                    for (char c : adapterName) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-                    if (lower.find("turnip") == std::string::npos) {
+                    std::string lowerAdapter, lowerDrv;
+                    lowerAdapter.reserve(adapterName.size());
+                    for (char c : adapterName) lowerAdapter.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                    lowerDrv.reserve(drvName.size());
+                    for (char c : drvName) lowerDrv.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                    /* Note: Mesa Turnip v26+ on Adreno 740 / Snapdragon G3x Gen 2 (FDA32) reports
+                     * deviceName='Adreno (TM) 740' without the 'Turnip' prefix, while driverID is
+                     * always VK_DRIVER_ID_MESA_TURNIP (18) and driverName is 'turnip'. */
+                    bool isTurnip = (drvId == VK_DRIVER_ID_MESA_TURNIP) ||
+                                    (lowerDrv.find("turnip") != std::string::npos) ||
+                                    (lowerAdapter.find("turnip") != std::string::npos);
+                    if (!isTurnip) {
                         dlclose(h);
                         std::string gpu;
                         void* sys = openSystemVulkan(outGipa, outGdpa, &gpu);
-                        recordSummary("Vulkan driver: System fallback (Turnip hook fell back to '%s', gpu='%s')",
-                            adapterName.empty() ? drvLib.c_str() : adapterName.c_str(), gpu.c_str());
+                        recordSummary("Vulkan driver: System fallback (Turnip hook fell back to '%s', drv='%s', gpu='%s')",
+                            adapterName.empty() ? drvLib.c_str() : adapterName.c_str(),
+                            drvName.empty() ? "?" : drvName.c_str(),
+                            gpu.c_str());
                         return sys;
                     }
                 }
                 if (outGipa) *outGipa = gipa;
                 if (outGdpa) *outGdpa = gdpa;
-                char apiStr[32];
-                std::snprintf(apiStr, sizeof(apiStr), "%u.%u.%u",
-                    VK_VERSION_MAJOR(drvApiVersion), VK_VERSION_MINOR(drvApiVersion), VK_VERSION_PATCH(drvApiVersion));
+                char apiStr[64];
+                std::snprintf(apiStr, sizeof(apiStr), "%u.%u.%u, drv=%s/%u",
+                    VK_VERSION_MAJOR(drvApiVersion), VK_VERSION_MINOR(drvApiVersion), VK_VERSION_PATCH(drvApiVersion),
+                    drvName.empty() ? "?" : drvName.c_str(), drvId);
                 recordSummary("Vulkan driver: Custom '%s' (adapter='%s', api=%s, loader=%s)",
                     label.c_str(),
                     adapterName.empty() ? drvLib.c_str() : adapterName.c_str(),

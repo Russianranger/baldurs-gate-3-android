@@ -40,6 +40,9 @@
     <string name="drv_mode_custom_none">Custom (none)</string>
     <string name="btn_import_driver">Import Driver (.zip/.so)</string>
     <string name="btn_remove_driver">Remove (%1$s)</string>
+    <string name="btn_swap_rb">Blue Tint Fix (R↔B): %1$s</string>
+    <string name="state_on">On</string>
+    <string name="state_off">Off</string>
     <string name="drv_importing">Importing custom Vulkan driver …</string>
     <string name="drv_imported">Custom Vulkan driver imported: %1$s</string>
     <string name="drv_removed">Custom Vulkan driver removed (reset to Auto).</string>

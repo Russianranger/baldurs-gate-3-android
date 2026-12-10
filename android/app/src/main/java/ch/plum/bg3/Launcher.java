@@ -26,6 +26,7 @@ public class Launcher extends Activity {
     public static final String PREF_RES_MODE = "res_mode"; // 0=720p, 1=900p, 2=1080p
     public static final String PREF_ASPECT_MODE = "aspect_mode"; // 0=native_fullscreen, 1=stretch_16_9, 2=fit_16_9
     public static final String PREF_PERF_PRESET = "perf_preset"; // 0=60fps, 1=balanced, 2=custom, 3=native_no_fsr
+    public static final String PREF_SWAP_RB = "swap_rb"; // boolean: fix blue tint (R<->B channel swap on Turnip/Android 13)
     private static final int REQ_FOLDER = 1001;
     private static final int REQ_ZIP = 1002;
     private static final int REQ_DRIVER = 1003;
@@ -46,6 +47,7 @@ public class Launcher extends Activity {
     private Button driverBtn;
     private Button importDrvBtn;
     private Button removeDrvBtn;
+    private Button swapRbBtn;
     private Button copyLogBtn;
     private Button exportLogBtn;
     private CustomDriverManager customDrivers;
@@ -264,6 +266,10 @@ public class Launcher extends Activity {
         });
         drvRow.addView(removeDrvBtn);
 
+        swapRbBtn = makeButton("", "#2B2936");
+        swapRbBtn.setOnClickListener(v -> toggleSwapRb());
+        drvRow.addView(swapRbBtn);
+
         android.widget.HorizontalScrollView perfScroll = new android.widget.HorizontalScrollView(this);
         perfScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout perfRow = new LinearLayout(this);
@@ -319,6 +325,7 @@ public class Launcher extends Activity {
         logRow.addView(exportLogBtn);
 
         updateDriverControls();
+        updateSwapRbButton();
         updatePresetButton();
         updateAspectButton();
 
@@ -371,6 +378,21 @@ public class Launcher extends Activity {
             removeDrvBtn.setVisibility(has ? View.VISIBLE : View.GONE);
             if (has) removeDrvBtn.setText(getString(R.string.btn_remove_driver, customDrivers.getName()));
         }
+    }
+
+    private void updateSwapRbButton() {
+        if (swapRbBtn == null) return;
+        boolean on = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_SWAP_RB, false);
+        String state = getString(on ? R.string.state_on : R.string.state_off);
+        swapRbBtn.setText(getString(R.string.btn_swap_rb, state));
+        swapRbBtn.setBackgroundColor(Color.parseColor(on ? "#263B52" : "#2B2936"));
+    }
+
+    private void toggleSwapRb() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean next = !prefs.getBoolean(PREF_SWAP_RB, false);
+        prefs.edit().putBoolean(PREF_SWAP_RB, next).apply();
+        updateSwapRbButton();
     }
 
     private void updatePresetButton() {
@@ -464,7 +486,10 @@ public class Launcher extends Activity {
                 .append(" (Android ").append(android.os.Build.VERSION.RELEASE)
                 .append(", SDK ").append(android.os.Build.VERSION.SDK_INT)
                 .append(", ABI ").append(abi).append(")\n");
-        sb.append("Settings: res=").append(resStr).append(" | aspect=").append(aspectStr).append(" | preset=").append(presetStr).append('\n');
+        boolean swapRb = prefs.getBoolean(PREF_SWAP_RB, false);
+        sb.append("Settings: res=").append(resStr).append(" | aspect=").append(aspectStr)
+                .append(" | preset=").append(presetStr)
+                .append(" | swap_rb=").append(swapRb ? "on" : "off").append('\n');
         sb.append("Vulkan Driver Config: ").append(customDrivers.getMode()).append(" | Custom: ").append(customInfo).append('\n');
         sb.append("Vulkan Driver Last Active: ").append(lastNative).append('\n');
         if (!crash.isEmpty()) sb.append("Last Crash: ").append(crash).append('\n');

@@ -562,6 +562,615 @@ static uint32_t g_dither_patched = 0;
 static uint32_t g_fp16_patched = 0;
 static uint64_t g_fp16_ops_total = 0;
 static int g_swapchain_mailbox = 0;
+static int g_swap_rb = -1;       /* BG3_SWAP_RB: 0=off, 1=hardware R<->B swap before vkQueuePresentKHR */
+static uint32_t g_swaprb_qfam = 0;
+
+static inline int vk_swap_rb_enabled(void) {
+    if (g_swap_rb < 0) {
+        const char *e = getenv("BG3_SWAP_RB");
+        g_swap_rb = (e && e[0] == '1') ? 1 : 0;
+    }
+    return g_swap_rb;
+}
+
+#define SWAPRB_MAX_IMGS 16
+/* Clean-room fullscreen triangle VS + texelFetch().bgra FS (SPIR-V 1.0, 0 vertex buffers). */
+static const uint32_t k_swaprb_vert_spv[184] = {
+    0x07230203u, 0x00010000u, 0x000d000au, 0x00000029u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x0000001fu, 0x00040047u,
+    0x0000000cu, 0x0000000bu, 0x0000002au, 0x00050048u, 0x0000001du, 0x00000000u, 0x0000000bu, 0x00000000u,
+    0x00050048u, 0x0000001du, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001du, 0x00000002u,
+    0x0000000bu, 0x00000003u, 0x00050048u, 0x0000001du, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00030047u,
+    0x0000001du, 0x00000002u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u,
+    0x00000006u, 0x00000020u, 0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u, 0x00040020u, 0x0000000bu,
+    0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu, 0x00000001u, 0x0004002bu, 0x0000000au,
+    0x0000000eu, 0x00000001u, 0x00020014u, 0x0000000fu, 0x0004002bu, 0x00000006u, 0x00000011u, 0x40400000u,
+    0x0004002bu, 0x00000006u, 0x00000012u, 0xbf800000u, 0x0004002bu, 0x0000000au, 0x00000015u, 0x00000002u,
+    0x00040017u, 0x00000019u, 0x00000006u, 0x00000004u, 0x00040015u, 0x0000001au, 0x00000020u, 0x00000000u,
+    0x0004002bu, 0x0000001au, 0x0000001bu, 0x00000001u, 0x0004001cu, 0x0000001cu, 0x00000006u, 0x0000001bu,
+    0x0006001eu, 0x0000001du, 0x00000019u, 0x00000006u, 0x0000001cu, 0x0000001cu, 0x00040020u, 0x0000001eu,
+    0x00000003u, 0x0000001du, 0x0004003bu, 0x0000001eu, 0x0000001fu, 0x00000003u, 0x0004002bu, 0x0000000au,
+    0x00000020u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000022u, 0x00000000u, 0x0004002bu, 0x00000006u,
+    0x00000023u, 0x3f800000u, 0x00040020u, 0x00000027u, 0x00000003u, 0x00000019u, 0x00050036u, 0x00000002u,
+    0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000au, 0x0000000du,
+    0x0000000cu, 0x000500aau, 0x0000000fu, 0x00000010u, 0x0000000du, 0x0000000eu, 0x000600a9u, 0x00000006u,
+    0x00000013u, 0x00000010u, 0x00000011u, 0x00000012u, 0x000500aau, 0x0000000fu, 0x00000016u, 0x0000000du,
+    0x00000015u, 0x000600a9u, 0x00000006u, 0x00000017u, 0x00000016u, 0x00000011u, 0x00000012u, 0x00070050u,
+    0x00000019u, 0x00000026u, 0x00000013u, 0x00000017u, 0x00000022u, 0x00000023u, 0x00050041u, 0x00000027u,
+    0x00000028u, 0x0000001fu, 0x00000020u, 0x0003003eu, 0x00000028u, 0x00000026u, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t k_swaprb_frag_spv[157] = {
+    0x07230203u, 0x00010000u, 0x000d000au, 0x0000001bu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000010u, 0x00030010u,
+    0x00000004u, 0x00000007u, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000du,
+    0x00000022u, 0x00000000u, 0x00040047u, 0x0000000du, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000010u,
+    0x0000000bu, 0x0000000fu, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u,
+    0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u,
+    0x00000003u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00090019u, 0x0000000au,
+    0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu,
+    0x0000000bu, 0x0000000au, 0x00040020u, 0x0000000cu, 0x00000000u, 0x0000000bu, 0x0004003bu, 0x0000000cu,
+    0x0000000du, 0x00000000u, 0x00040020u, 0x0000000fu, 0x00000001u, 0x00000007u, 0x0004003bu, 0x0000000fu,
+    0x00000010u, 0x00000001u, 0x00040017u, 0x00000011u, 0x00000006u, 0x00000002u, 0x00040015u, 0x00000014u,
+    0x00000020u, 0x00000001u, 0x00040017u, 0x00000015u, 0x00000014u, 0x00000002u, 0x0004002bu, 0x00000014u,
+    0x00000017u, 0x00000000u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+    0x00000005u, 0x0004003du, 0x0000000bu, 0x0000000eu, 0x0000000du, 0x0004003du, 0x00000007u, 0x00000012u,
+    0x00000010u, 0x0007004fu, 0x00000011u, 0x00000013u, 0x00000012u, 0x00000012u, 0x00000000u, 0x00000001u,
+    0x0004006eu, 0x00000015u, 0x00000016u, 0x00000013u, 0x00040064u, 0x0000000au, 0x00000018u, 0x0000000eu,
+    0x0007005fu, 0x00000007u, 0x00000019u, 0x00000018u, 0x00000016u, 0x00000002u, 0x00000017u, 0x0009004fu,
+    0x00000007u, 0x0000001au, 0x00000019u, 0x00000019u, 0x00000002u, 0x00000001u, 0x00000000u, 0x00000003u,
+    0x0003003eu, 0x00000009u, 0x0000001au, 0x000100fdu, 0x00010038u,
+};
+
+typedef struct SwapRBState {
+    int ready;
+    VkDevice dev;
+    VkSwapchainKHR swapchain;
+    VkFormat sc_fmt;
+    uint32_t width;
+    uint32_t height;
+    uint32_t img_cnt;
+    VkImage sc_imgs[SWAPRB_MAX_IMGS];
+    VkImageView sc_views[SWAPRB_MAX_IMGS];
+    VkFramebuffer fbs[SWAPRB_MAX_IMGS];
+    VkImage tmp_img;
+    VkDeviceMemory tmp_mem;
+    VkImageView tmp_view;
+    VkSampler sampler;
+    VkDescriptorSetLayout dsl;
+    VkDescriptorPool dpool;
+    VkDescriptorSet dset;
+    VkRenderPass rp;
+    VkPipelineLayout playout;
+    VkPipeline pipe;
+    VkCommandPool pool;
+    VkCommandBuffer cbs[SWAPRB_MAX_IMGS];
+    VkSemaphore sems[SWAPRB_MAX_IMGS];
+    VkFence fences[SWAPRB_MAX_IMGS];
+    uint8_t fence_busy[SWAPRB_MAX_IMGS];
+    PFN_vkQueueSubmit queue_submit;
+    PFN_vkWaitForFences wait_fences;
+    PFN_vkResetFences reset_fences;
+} SwapRBState;
+
+static SwapRBState g_swaprb;
+
+static void vk_swaprb_cleanup(VkDevice dev) {
+    if (!g_swaprb.dev) return;
+    if (!dev) dev = g_swaprb.dev;
+    if (dev != g_swaprb.dev || !g_vk_gdpa) return;
+    PFN_vkDeviceWaitIdle dwi = (PFN_vkDeviceWaitIdle)g_vk_gdpa(dev, "vkDeviceWaitIdle");
+    if (dwi) dwi(dev);
+    PFN_vkDestroyFence df = (PFN_vkDestroyFence)g_vk_gdpa(dev, "vkDestroyFence");
+    PFN_vkDestroySemaphore ds = (PFN_vkDestroySemaphore)g_vk_gdpa(dev, "vkDestroySemaphore");
+    PFN_vkDestroyCommandPool dcp = (PFN_vkDestroyCommandPool)g_vk_gdpa(dev, "vkDestroyCommandPool");
+    PFN_vkDestroyFramebuffer dfb = (PFN_vkDestroyFramebuffer)g_vk_gdpa(dev, "vkDestroyFramebuffer");
+    PFN_vkDestroyImageView div = (PFN_vkDestroyImageView)g_vk_gdpa(dev, "vkDestroyImageView");
+    PFN_vkDestroyPipeline dp = (PFN_vkDestroyPipeline)g_vk_gdpa(dev, "vkDestroyPipeline");
+    PFN_vkDestroyPipelineLayout dpl = (PFN_vkDestroyPipelineLayout)g_vk_gdpa(dev, "vkDestroyPipelineLayout");
+    PFN_vkDestroyRenderPass drp = (PFN_vkDestroyRenderPass)g_vk_gdpa(dev, "vkDestroyRenderPass");
+    PFN_vkDestroyDescriptorPool ddp = (PFN_vkDestroyDescriptorPool)g_vk_gdpa(dev, "vkDestroyDescriptorPool");
+    PFN_vkDestroyDescriptorSetLayout ddsl = (PFN_vkDestroyDescriptorSetLayout)g_vk_gdpa(dev, "vkDestroyDescriptorSetLayout");
+    PFN_vkDestroySampler dsmp = (PFN_vkDestroySampler)g_vk_gdpa(dev, "vkDestroySampler");
+    PFN_vkDestroyImage di = (PFN_vkDestroyImage)g_vk_gdpa(dev, "vkDestroyImage");
+    PFN_vkFreeMemory fm = (PFN_vkFreeMemory)g_vk_gdpa(dev, "vkFreeMemory");
+    for (uint32_t i = 0; i < g_swaprb.img_cnt && i < SWAPRB_MAX_IMGS; i++) {
+        if (g_swaprb.fences[i] && df) df(dev, g_swaprb.fences[i], NULL);
+        if (g_swaprb.sems[i] && ds) ds(dev, g_swaprb.sems[i], NULL);
+        if (g_swaprb.fbs[i] && dfb) dfb(dev, g_swaprb.fbs[i], NULL);
+        if (g_swaprb.sc_views[i] && div) div(dev, g_swaprb.sc_views[i], NULL);
+    }
+    if (g_swaprb.pool && dcp) dcp(dev, g_swaprb.pool, NULL);
+    if (g_swaprb.pipe && dp) dp(dev, g_swaprb.pipe, NULL);
+    if (g_swaprb.playout && dpl) dpl(dev, g_swaprb.playout, NULL);
+    if (g_swaprb.rp && drp) drp(dev, g_swaprb.rp, NULL);
+    if (g_swaprb.dpool && ddp) ddp(dev, g_swaprb.dpool, NULL);
+    if (g_swaprb.dsl && ddsl) ddsl(dev, g_swaprb.dsl, NULL);
+    if (g_swaprb.sampler && dsmp) dsmp(dev, g_swaprb.sampler, NULL);
+    if (g_swaprb.tmp_view && div) div(dev, g_swaprb.tmp_view, NULL);
+    if (g_swaprb.tmp_img && di) di(dev, g_swaprb.tmp_img, NULL);
+    if (g_swaprb.tmp_mem && fm) fm(dev, g_swaprb.tmp_mem, NULL);
+    memset(&g_swaprb, 0, sizeof(g_swaprb));
+}
+
+static void vk_swaprb_init(VkDevice dev, VkSwapchainKHR sc, VkFormat sc_fmt, uint32_t w, uint32_t h) {
+    vk_swaprb_cleanup(dev);
+    if (!dev || !sc || !w || !h || !g_vk_gdpa || !g_vk_gipa || !g_vk_phys_dev) return;
+
+    PFN_vkGetSwapchainImagesKHR get_imgs = (PFN_vkGetSwapchainImagesKHR)g_vk_gdpa(dev, "vkGetSwapchainImagesKHR");
+    PFN_vkCreateImage create_img = (PFN_vkCreateImage)g_vk_gdpa(dev, "vkCreateImage");
+    PFN_vkGetImageMemoryRequirements get_imr = (PFN_vkGetImageMemoryRequirements)g_vk_gdpa(dev, "vkGetImageMemoryRequirements");
+    PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)g_vk_gdpa(dev, "vkAllocateMemory");
+    PFN_vkBindImageMemory bind_img = (PFN_vkBindImageMemory)g_vk_gdpa(dev, "vkBindImageMemory");
+    PFN_vkCreateImageView create_iv = (PFN_vkCreateImageView)g_vk_gdpa(dev, "vkCreateImageView");
+    PFN_vkCreateSampler create_smp = (PFN_vkCreateSampler)g_vk_gdpa(dev, "vkCreateSampler");
+    PFN_vkCreateDescriptorSetLayout create_dsl = (PFN_vkCreateDescriptorSetLayout)g_vk_gdpa(dev, "vkCreateDescriptorSetLayout");
+    PFN_vkCreateDescriptorPool create_dp = (PFN_vkCreateDescriptorPool)g_vk_gdpa(dev, "vkCreateDescriptorPool");
+    PFN_vkAllocateDescriptorSets alloc_ds = (PFN_vkAllocateDescriptorSets)g_vk_gdpa(dev, "vkAllocateDescriptorSets");
+    PFN_vkUpdateDescriptorSets upd_ds = (PFN_vkUpdateDescriptorSets)g_vk_gdpa(dev, "vkUpdateDescriptorSets");
+    PFN_vkCreateRenderPass create_rp = (PFN_vkCreateRenderPass)g_vk_gdpa(dev, "vkCreateRenderPass");
+    PFN_vkCreateFramebuffer create_fb = (PFN_vkCreateFramebuffer)g_vk_gdpa(dev, "vkCreateFramebuffer");
+    PFN_vkCreatePipelineLayout create_pl = (PFN_vkCreatePipelineLayout)g_vk_gdpa(dev, "vkCreatePipelineLayout");
+    PFN_vkCreateShaderModule create_sm = (PFN_vkCreateShaderModule)g_vk_gdpa(dev, "vkCreateShaderModule");
+    PFN_vkDestroyShaderModule destroy_sm = (PFN_vkDestroyShaderModule)g_vk_gdpa(dev, "vkDestroyShaderModule");
+    PFN_vkCreateGraphicsPipelines create_gp = (PFN_vkCreateGraphicsPipelines)g_vk_gdpa(dev, "vkCreateGraphicsPipelines");
+    PFN_vkCreateCommandPool create_cp = (PFN_vkCreateCommandPool)g_vk_gdpa(dev, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers alloc_cb = (PFN_vkAllocateCommandBuffers)g_vk_gdpa(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer begin_cb = (PFN_vkBeginCommandBuffer)g_vk_gdpa(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)g_vk_gdpa(dev, "vkEndCommandBuffer");
+    PFN_vkCmdPipelineBarrier cmd_bar = (PFN_vkCmdPipelineBarrier)g_vk_gdpa(dev, "vkCmdPipelineBarrier");
+    PFN_vkCmdCopyImage cmd_copy = (PFN_vkCmdCopyImage)g_vk_gdpa(dev, "vkCmdCopyImage");
+    PFN_vkCmdBeginRenderPass cmd_brp = (PFN_vkCmdBeginRenderPass)g_vk_gdpa(dev, "vkCmdBeginRenderPass");
+    PFN_vkCmdEndRenderPass cmd_erp = (PFN_vkCmdEndRenderPass)g_vk_gdpa(dev, "vkCmdEndRenderPass");
+    PFN_vkCmdBindPipeline cmd_bp = (PFN_vkCmdBindPipeline)g_vk_gdpa(dev, "vkCmdBindPipeline");
+    PFN_vkCmdBindDescriptorSets cmd_bds = (PFN_vkCmdBindDescriptorSets)g_vk_gdpa(dev, "vkCmdBindDescriptorSets");
+    PFN_vkCmdDraw cmd_draw = (PFN_vkCmdDraw)g_vk_gdpa(dev, "vkCmdDraw");
+    PFN_vkCreateSemaphore create_sem = (PFN_vkCreateSemaphore)g_vk_gdpa(dev, "vkCreateSemaphore");
+    PFN_vkCreateFence create_fence = (PFN_vkCreateFence)g_vk_gdpa(dev, "vkCreateFence");
+    PFN_vkQueueSubmit q_submit = (PFN_vkQueueSubmit)g_vk_gdpa(dev, "vkQueueSubmit");
+    PFN_vkWaitForFences w_fences = (PFN_vkWaitForFences)g_vk_gdpa(dev, "vkWaitForFences");
+    PFN_vkResetFences r_fences = (PFN_vkResetFences)g_vk_gdpa(dev, "vkResetFences");
+    PFN_vkGetPhysicalDeviceMemoryProperties get_mp =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)g_vk_gipa(g_vk_instance, "vkGetPhysicalDeviceMemoryProperties");
+    if (!get_imgs || !create_img || !get_imr || !alloc_mem || !bind_img || !create_iv ||
+        !create_smp || !create_dsl || !create_dp || !alloc_ds || !upd_ds || !create_rp ||
+        !create_fb || !create_pl || !create_sm || !destroy_sm || !create_gp || !create_cp ||
+        !alloc_cb || !begin_cb || !end_cb || !cmd_bar || !cmd_copy || !cmd_brp || !cmd_erp ||
+        !cmd_bp || !cmd_bds || !cmd_draw || !create_sem || !create_fence || !q_submit ||
+        !w_fences || !r_fences || !get_mp) {
+        LOGW("VKOPT SWAP_RB: missing required Vulkan entrypoints");
+        return;
+    }
+
+    uint32_t cnt = 0;
+    if (get_imgs(dev, sc, &cnt, NULL) != VK_SUCCESS || cnt == 0) return;
+    if (cnt > SWAPRB_MAX_IMGS) cnt = SWAPRB_MAX_IMGS;
+    if (get_imgs(dev, sc, &cnt, g_swaprb.sc_imgs) != VK_SUCCESS) return;
+
+    g_swaprb.dev = dev;
+    g_swaprb.swapchain = sc;
+    g_swaprb.sc_fmt = sc_fmt;
+    g_swaprb.width = w;
+    g_swaprb.height = h;
+    g_swaprb.img_cnt = cnt;
+    g_swaprb.queue_submit = q_submit;
+    g_swaprb.wait_fences = w_fences;
+    g_swaprb.reset_fences = r_fences;
+
+    /* Same-format staging image so vkCmdCopyImage is an exact bit copy on every driver. */
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = sc_fmt;
+    ici.extent.width = w;
+    ici.extent.height = h;
+    ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (create_img(dev, &ici, NULL, &g_swaprb.tmp_img) != VK_SUCCESS) {
+        LOGW("VKOPT SWAP_RB: vkCreateImage failed");
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof(mr));
+    get_imr(dev, g_swaprb.tmp_img, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    get_mp(g_vk_phys_dev, &mp);
+    uint32_t mt = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((mr.memoryTypeBits & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mt = i; break;
+        }
+    }
+    if (mt == UINT32_MAX) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if (mr.memoryTypeBits & (1u << i)) { mt = i; break; }
+        }
+    }
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (mt == UINT32_MAX || alloc_mem(dev, &mai, NULL, &g_swaprb.tmp_mem) != VK_SUCCESS ||
+        bind_img(dev, g_swaprb.tmp_img, g_swaprb.tmp_mem, 0) != VK_SUCCESS) {
+        LOGW("VKOPT SWAP_RB: image memory alloc/bind failed");
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkImageViewCreateInfo ivci;
+    memset(&ivci, 0, sizeof(ivci));
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = g_swaprb.tmp_img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = sc_fmt;
+    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.levelCount = 1;
+    ivci.subresourceRange.layerCount = 1;
+    if (create_iv(dev, &ivci, NULL, &g_swaprb.tmp_view) != VK_SUCCESS) {
+        LOGW("VKOPT SWAP_RB: tmp ImageView failed");
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkSamplerCreateInfo smpci;
+    memset(&smpci, 0, sizeof(smpci));
+    smpci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    smpci.magFilter = VK_FILTER_NEAREST;
+    smpci.minFilter = VK_FILTER_NEAREST;
+    smpci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    smpci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    smpci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (create_smp(dev, &smpci, NULL, &g_swaprb.sampler) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkDescriptorSetLayoutBinding dslb;
+    memset(&dslb, 0, sizeof(dslb));
+    dslb.binding = 0;
+    dslb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    dslb.descriptorCount = 1;
+    dslb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dslci;
+    memset(&dslci, 0, sizeof(dslci));
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 1;
+    dslci.pBindings = &dslb;
+    if (create_dsl(dev, &dslci, NULL, &g_swaprb.dsl) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+    VkDescriptorPoolCreateInfo dpci;
+    memset(&dpci, 0, sizeof(dpci));
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &dps;
+    if (create_dp(dev, &dpci, NULL, &g_swaprb.dpool) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+    VkDescriptorSetAllocateInfo dsai;
+    memset(&dsai, 0, sizeof(dsai));
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = g_swaprb.dpool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &g_swaprb.dsl;
+    if (alloc_ds(dev, &dsai, &g_swaprb.dset) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+    VkDescriptorImageInfo dii;
+    memset(&dii, 0, sizeof(dii));
+    dii.sampler = g_swaprb.sampler;
+    dii.imageView = g_swaprb.tmp_view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet wds;
+    memset(&wds, 0, sizeof(wds));
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = g_swaprb.dset;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    upd_ds(dev, 1, &wds, 0, NULL);
+
+    VkAttachmentDescription att;
+    memset(&att, 0, sizeof(att));
+    att.format = sc_fmt;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subd;
+    memset(&subd, 0, sizeof(subd));
+    subd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subd.colorAttachmentCount = 1;
+    subd.pColorAttachments = &cref;
+    VkSubpassDependency dep;
+    memset(&dep, 0, sizeof(dep));
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpci;
+    memset(&rpci, 0, sizeof(rpci));
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &att;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &subd;
+    rpci.dependencyCount = 1;
+    rpci.pDependencies = &dep;
+    if (create_rp(dev, &rpci, NULL, &g_swaprb.rp) != VK_SUCCESS) {
+        LOGW("VKOPT SWAP_RB: vkCreateRenderPass failed");
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkPipelineLayoutCreateInfo plci;
+    memset(&plci, 0, sizeof(plci));
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &g_swaprb.dsl;
+    if (create_pl(dev, &plci, NULL, &g_swaprb.playout) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo vsci;
+    memset(&vsci, 0, sizeof(vsci));
+    vsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vsci.codeSize = sizeof(k_swaprb_vert_spv);
+    vsci.pCode = k_swaprb_vert_spv;
+    VkShaderModuleCreateInfo fsci;
+    memset(&fsci, 0, sizeof(fsci));
+    fsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fsci.codeSize = sizeof(k_swaprb_frag_spv);
+    fsci.pCode = k_swaprb_frag_spv;
+    if (create_sm(dev, &vsci, NULL, &vs) != VK_SUCCESS ||
+        create_sm(dev, &fsci, NULL, &fs) != VK_SUCCESS) {
+        if (vs) destroy_sm(dev, vs, NULL);
+        if (fs) destroy_sm(dev, fs, NULL);
+        LOGW("VKOPT SWAP_RB: shader module creation failed");
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    memset(&ia, 0, sizeof(ia));
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+    VkRect2D scis = { {0, 0}, {w, h} };
+    VkPipelineViewportStateCreateInfo vps;
+    memset(&vps, 0, sizeof(vps));
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &scis;
+    VkPipelineRasterizationStateCreateInfo rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba;
+    memset(&cba, 0, sizeof(cba));
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb_st;
+    memset(&cb_st, 0, sizeof(cb_st));
+    cb_st.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_st.attachmentCount = 1;
+    cb_st.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo gpci;
+    memset(&gpci, 0, sizeof(gpci));
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vps;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pColorBlendState = &cb_st;
+    gpci.layout = g_swaprb.playout;
+    gpci.renderPass = g_swaprb.rp;
+    gpci.subpass = 0;
+    VkResult pr = create_gp(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &g_swaprb.pipe);
+    destroy_sm(dev, vs, NULL);
+    destroy_sm(dev, fs, NULL);
+    if (pr != VK_SUCCESS) {
+        LOGW("VKOPT SWAP_RB: vkCreateGraphicsPipelines failed (%d)", (int)pr);
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkCommandPoolCreateInfo cpci;
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = g_swaprb_qfam;
+    if (create_cp(dev, &cpci, NULL, &g_swaprb.pool) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkCommandBufferAllocateInfo cbai;
+    memset(&cbai, 0, sizeof(cbai));
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = g_swaprb.pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = cnt;
+    if (alloc_cb(dev, &cbai, g_swaprb.cbs) != VK_SUCCESS) {
+        vk_swaprb_cleanup(dev);
+        return;
+    }
+
+    VkSemaphoreCreateInfo sci;
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        ivci.image = g_swaprb.sc_imgs[i];
+        if (create_iv(dev, &ivci, NULL, &g_swaprb.sc_views[i]) != VK_SUCCESS) {
+            vk_swaprb_cleanup(dev);
+            return;
+        }
+        VkFramebufferCreateInfo fbci;
+        memset(&fbci, 0, sizeof(fbci));
+        fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbci.renderPass = g_swaprb.rp;
+        fbci.attachmentCount = 1;
+        fbci.pAttachments = &g_swaprb.sc_views[i];
+        fbci.width = w;
+        fbci.height = h;
+        fbci.layers = 1;
+        if (create_fb(dev, &fbci, NULL, &g_swaprb.fbs[i]) != VK_SUCCESS ||
+            create_sem(dev, &sci, NULL, &g_swaprb.sems[i]) != VK_SUCCESS ||
+            create_fence(dev, &fci, NULL, &g_swaprb.fences[i]) != VK_SUCCESS) {
+            vk_swaprb_cleanup(dev);
+            return;
+        }
+
+        VkCommandBuffer cb = g_swaprb.cbs[i];
+        VkCommandBufferBeginInfo cbbi;
+        memset(&cbbi, 0, sizeof(cbbi));
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (begin_cb(cb, &cbbi) != VK_SUCCESS) {
+            vk_swaprb_cleanup(dev);
+            return;
+        }
+
+        /* 1. Transition sc_img (PRESENT_SRC -> TRANSFER_SRC) and tmp_img (UNDEFINED -> TRANSFER_DST). */
+        VkImageMemoryBarrier b1[2];
+        memset(b1, 0, sizeof(b1));
+        b1[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b1[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b1[0].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b1[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b1[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[0].image = g_swaprb.sc_imgs[i];
+        b1[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b1[0].subresourceRange.levelCount = 1;
+        b1[0].subresourceRange.layerCount = 1;
+
+        b1[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b1[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b1[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[1].image = g_swaprb.tmp_img;
+        b1[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b1[1].subresourceRange.levelCount = 1;
+        b1[1].subresourceRange.layerCount = 1;
+
+        cmd_bar(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, NULL, 0, NULL, 2, b1);
+
+        /* 2. Exact same-format copy sc_img -> tmp_img. */
+        VkImageCopy ic;
+        memset(&ic, 0, sizeof(ic));
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.dstSubresource.layerCount = 1;
+        ic.extent.width = w;
+        ic.extent.height = h;
+        ic.extent.depth = 1;
+        cmd_copy(cb, g_swaprb.sc_imgs[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 g_swaprb.tmp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+
+        /* 3. Transition tmp_img -> SHADER_READ_ONLY_OPTIMAL for fragment sampling. */
+        VkImageMemoryBarrier b2;
+        memset(&b2, 0, sizeof(b2));
+        b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.image = g_swaprb.tmp_img;
+        b2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b2.subresourceRange.levelCount = 1;
+        b2.subresourceRange.layerCount = 1;
+        cmd_bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0, 0, NULL, 0, NULL, 1, &b2);
+
+        /* 4. Fullscreen triangle R<->B channel swap pass directly into sc_img (finalLayout = PRESENT_SRC_KHR). */
+        VkRenderPassBeginInfo rpbi;
+        memset(&rpbi, 0, sizeof(rpbi));
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = g_swaprb.rp;
+        rpbi.framebuffer = g_swaprb.fbs[i];
+        rpbi.renderArea.extent.width = w;
+        rpbi.renderArea.extent.height = h;
+        cmd_brp(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        cmd_bp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_swaprb.pipe);
+        cmd_bds(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_swaprb.playout, 0, 1, &g_swaprb.dset, 0, NULL);
+        cmd_draw(cb, 3, 1, 0, 0);
+        cmd_erp(cb);
+
+        if (end_cb(cb) != VK_SUCCESS) {
+            vk_swaprb_cleanup(dev);
+            return;
+        }
+    }
+
+    g_swaprb.ready = 1;
+    LOGI("VKOPT SWAP_RB: shader pass active %ux%u fmt=%d imgs=%u qfam=%u",
+         w, h, (int)sc_fmt, cnt, g_swaprb_qfam);
+}
 
 static inline int vk_cvrs_mode(void) {
     if (g_cvrs_mode < 0) {
@@ -3056,6 +3665,29 @@ static int32_t vk_custom_CreateDevice(SeCpu *c, void *ctx) {
     if (bda_patched_field) *bda_patched_field = bda_saved_val;
     if (r == VK_SUCCESS) {
         g_vk_phys_dev = pd;
+        /* Track graphics queue family for optional present-time R<->B channel swap. */
+        g_swaprb_qfam = (in->queueCreateInfoCount > 0 && in->pQueueCreateInfos)
+                            ? in->pQueueCreateInfos[0].queueFamilyIndex : 0;
+        {
+            PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qfp =
+                (PFN_vkGetPhysicalDeviceQueueFamilyProperties)g_vk_gipa(
+                    g_vk_instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+            if (get_qfp && in->queueCreateInfoCount > 0 && in->pQueueCreateInfos) {
+                uint32_t qfc = 0;
+                get_qfp(pd, &qfc, NULL);
+                if (qfc > 0 && qfc <= 32) {
+                    VkQueueFamilyProperties qfps[32];
+                    get_qfp(pd, &qfc, qfps);
+                    for (uint32_t qi = 0; qi < in->queueCreateInfoCount; qi++) {
+                        uint32_t fam = in->pQueueCreateInfos[qi].queueFamilyIndex;
+                        if (fam < qfc && (qfps[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                            g_swaprb_qfam = fam;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         /* Detect Vulkan 1.3 (core VK_ATTACHMENT_STORE_OP_NONE) so RO-depth optimization never uses DONT_CARE */
         {
             PFN_vkGetPhysicalDeviceProperties gpdp_ver =
@@ -3358,12 +3990,40 @@ static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
             }
         }
     }
+    if (vk_swap_rb_enabled() && g_vk_gipa && g_vk_instance && g_vk_phys_dev && ci.surface) {
+        PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_caps =
+            (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)g_vk_gipa(
+                g_vk_instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        if (get_caps) {
+            VkSurfaceCapabilitiesKHR caps;
+            memset(&caps, 0, sizeof(caps));
+            if (get_caps(g_vk_phys_dev, ci.surface, &caps) == VK_SUCCESS) {
+                VkImageUsageFlags want = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                ci.imageUsage |= (want & caps.supportedUsageFlags);
+            }
+        }
+    }
 #endif
     VkResult r = fn(dev, &ci, NULL, out_sc);
-    LOGI("vkCreateSwapchainKHR (%ux%u fmt=%d imgs=%u pm=%d) -> %d",
+    LOGI("vkCreateSwapchainKHR (%ux%u fmt=%d cs=%d imgs=%u pm=%d usage=0x%x) -> %d",
          ci.imageExtent.width, ci.imageExtent.height, (int)ci.imageFormat,
-         ci.minImageCount, (int)ci.presentMode, r);
+         (int)ci.imageColorSpace, ci.minImageCount, (int)ci.presentMode,
+         (unsigned)ci.imageUsage, r);
+    if (r == VK_SUCCESS && vk_swap_rb_enabled() && out_sc && *out_sc) {
+        vk_swaprb_init(dev, *out_sc, ci.imageFormat, ci.imageExtent.width, ci.imageExtent.height);
+    }
     return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_custom_DestroySwapchainKHR(SeCpu *c, void *ctx) {
+    PFN_vkDestroySwapchainKHR fn = (PFN_vkDestroySwapchainKHR)ctx;
+    VkDevice dev = (VkDevice)(uintptr_t)SYSV_ARG0(c);
+    VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)SYSV_ARG1(c);
+    if (g_swaprb.ready && g_swaprb.swapchain == sc) {
+        vk_swaprb_cleanup(dev);
+    }
+    fn(dev, sc, NULL);
+    return sysv_ret_void(c);
 }
 
 static int32_t vk_custom_AcquireNextImageKHR(SeCpu *c, void *ctx) {
@@ -3569,8 +4229,42 @@ static int32_t vk_custom_QueuePresentKHR(SeCpu *c, void *ctx) {
     }
 #endif
     uint64_t t_pre = vk_now_ns();
-    VkResult r = fn((VkQueue)(uintptr_t)SYSV_ARG0(c),
-                    (const VkPresentInfoKHR *)(uintptr_t)SYSV_ARG1(c));
+    VkQueue queue = (VkQueue)(uintptr_t)SYSV_ARG0(c);
+    const VkPresentInfoKHR *pin = (const VkPresentInfoKHR *)(uintptr_t)SYSV_ARG1(c);
+    VkPresentInfoKHR pi_mod;
+    const VkPresentInfoKHR *puse = pin;
+    if (g_swaprb.ready && pin && pin->swapchainCount == 1 && pin->pSwapchains &&
+        pin->pImageIndices && pin->pSwapchains[0] == g_swaprb.swapchain) {
+        uint32_t idx = pin->pImageIndices[0];
+        if (idx < g_swaprb.img_cnt) {
+            if (g_swaprb.fence_busy[idx]) {
+                g_swaprb.wait_fences(g_swaprb.dev, 1, &g_swaprb.fences[idx], VK_TRUE, 2000000000ULL);
+                g_swaprb.reset_fences(g_swaprb.dev, 1, &g_swaprb.fences[idx]);
+                g_swaprb.fence_busy[idx] = 0;
+            }
+            VkPipelineStageFlags wait_stages[16];
+            uint32_t wcnt = pin->waitSemaphoreCount > 16 ? 16 : pin->waitSemaphoreCount;
+            for (uint32_t wi = 0; wi < wcnt; wi++) wait_stages[wi] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkSubmitInfo si;
+            memset(&si, 0, sizeof(si));
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.waitSemaphoreCount = wcnt;
+            si.pWaitSemaphores = wcnt > 0 ? pin->pWaitSemaphores : NULL;
+            si.pWaitDstStageMask = wcnt > 0 ? wait_stages : NULL;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &g_swaprb.cbs[idx];
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &g_swaprb.sems[idx];
+            if (g_swaprb.queue_submit(queue, 1, &si, g_swaprb.fences[idx]) == VK_SUCCESS) {
+                g_swaprb.fence_busy[idx] = 1;
+                pi_mod = *pin;
+                pi_mod.waitSemaphoreCount = 1;
+                pi_mod.pWaitSemaphores = &g_swaprb.sems[idx];
+                puse = &pi_mod;
+            }
+        }
+    }
+    VkResult r = fn(queue, puse);
     uint64_t t_post = vk_now_ns();
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
 
@@ -3764,6 +4458,8 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_GetPhysicalDeviceSurfaceFormats2KHR, host_fn);
     } else if (strcmp(name, "vkCreateSwapchainKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_CreateSwapchainKHR, host_fn);
+    } else if (strcmp(name, "vkDestroySwapchainKHR") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_custom_DestroySwapchainKHR, host_fn);
     } else if (strcmp(name, "vkAcquireNextImageKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_AcquireNextImageKHR, host_fn);
     } else if (strcmp(name, "vkAcquireNextImage2KHR") == 0) {
