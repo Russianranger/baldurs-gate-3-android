@@ -3171,6 +3171,137 @@ static int32_t vk_custom_GetPhysicalDeviceXlibPresentationSupportKHR(SeCpu *c, v
     return sysv_ret(c, VK_TRUE);
 }
 
+/* Android SurfaceFlinger presents RGBA_8888 natively. Some Qualcomm/custom drivers
+ * advertise BGRA (B8G8R8A8_UNORM/SRGB) alongside RGBA, which BG3's Windows-first
+ * format picker prefers, causing a Red/Blue channel swap ("blue filter" — Issue #2).
+ * Filter out B8G8R8A8_* whenever R8G8B8A8_* is available (BG3_ALLOW_BGRA_SWAPCHAIN=1
+ * disables filtering for diagnostics). */
+static int bg3_allow_bgra_swapchain(void) {
+    const char *e = getenv("BG3_ALLOW_BGRA_SWAPCHAIN");
+    return e && e[0] == '1';
+}
+
+static int vk_is_rgba_fmt(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
+}
+
+static int vk_is_bgra_fmt(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+static int32_t vk_custom_GetPhysicalDeviceSurfaceFormatsKHR(SeCpu *c, void *ctx) {
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR fn = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)ctx;
+    VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)SYSV_ARG0(c);
+    VkSurfaceKHR surf = (VkSurfaceKHR)(uintptr_t)SYSV_ARG1(c);
+    uint32_t *pCount = (uint32_t *)(uintptr_t)SYSV_ARG2(c);
+    VkSurfaceFormatKHR *pFormats = (VkSurfaceFormatKHR *)(uintptr_t)SYSV_ARG3(c);
+    if (!pCount) return sysv_ret(c, (uint64_t)(int64_t)VK_ERROR_INITIALIZATION_FAILED);
+#ifdef __ANDROID__
+    if (!bg3_allow_bgra_swapchain()) {
+        uint32_t total = 0;
+        VkResult r = fn(pd, surf, &total, NULL);
+        if (r != VK_SUCCESS || total == 0) {
+            *pCount = 0;
+            return sysv_ret(c, (uint64_t)(int64_t)r);
+        }
+        if (total > 64) total = 64;
+        VkSurfaceFormatKHR raw[64];
+        r = fn(pd, surf, &total, raw);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return sysv_ret(c, (uint64_t)(int64_t)r);
+        int has_rgba = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (vk_is_rgba_fmt(raw[i].format)) { has_rgba = 1; break; }
+        }
+        VkSurfaceFormatKHR filtered[64];
+        uint32_t fcount = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (has_rgba && vk_is_bgra_fmt(raw[i].format)) continue;
+            filtered[fcount++] = raw[i];
+        }
+        if (fcount == 0) {
+            memcpy(filtered, raw, total * sizeof(VkSurfaceFormatKHR));
+            fcount = total;
+        }
+        static int logged = 0;
+        if (!logged && pFormats != NULL) {
+            logged = 1;
+            char rbuf[160] = "", fbuf[160] = "";
+            size_t rp = 0, fp = 0;
+            for (uint32_t i = 0; i < total && rp + 16 < sizeof(rbuf); i++)
+                rp += (size_t)snprintf(rbuf + rp, sizeof(rbuf) - rp, "%s%d", i ? "," : "", (int)raw[i].format);
+            for (uint32_t i = 0; i < fcount && fp + 16 < sizeof(fbuf); i++)
+                fp += (size_t)snprintf(fbuf + fp, sizeof(fbuf) - fp, "%s%d", i ? "," : "", (int)filtered[i].format);
+            LOGI("SurfaceFormatsKHR raw=[%s] -> exposed=[%s] (has_rgba=%d)", rbuf, fbuf, has_rgba);
+        }
+        if (!pFormats) {
+            *pCount = fcount;
+            return sysv_ret(c, VK_SUCCESS);
+        }
+        uint32_t to_copy = (*pCount < fcount) ? *pCount : fcount;
+        memcpy(pFormats, filtered, to_copy * sizeof(VkSurfaceFormatKHR));
+        VkResult out_res = (*pCount < fcount) ? VK_INCOMPLETE : VK_SUCCESS;
+        *pCount = to_copy;
+        return sysv_ret(c, (uint64_t)(int64_t)out_res);
+    }
+#endif
+    VkResult r = fn(pd, surf, pCount, pFormats);
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
+static int32_t vk_custom_GetPhysicalDeviceSurfaceFormats2KHR(SeCpu *c, void *ctx) {
+    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR fn = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)ctx;
+    VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)SYSV_ARG0(c);
+    const VkPhysicalDeviceSurfaceInfo2KHR *pInfo = (const VkPhysicalDeviceSurfaceInfo2KHR *)(uintptr_t)SYSV_ARG1(c);
+    uint32_t *pCount = (uint32_t *)(uintptr_t)SYSV_ARG2(c);
+    VkSurfaceFormat2KHR *pFormats = (VkSurfaceFormat2KHR *)(uintptr_t)SYSV_ARG3(c);
+    if (!pCount) return sysv_ret(c, (uint64_t)(int64_t)VK_ERROR_INITIALIZATION_FAILED);
+#ifdef __ANDROID__
+    if (!bg3_allow_bgra_swapchain()) {
+        uint32_t total = 0;
+        VkResult r = fn(pd, pInfo, &total, NULL);
+        if (r != VK_SUCCESS || total == 0) {
+            *pCount = 0;
+            return sysv_ret(c, (uint64_t)(int64_t)r);
+        }
+        if (total > 64) total = 64;
+        VkSurfaceFormat2KHR raw[64];
+        for (uint32_t i = 0; i < total; i++) {
+            memset(&raw[i], 0, sizeof(raw[i]));
+            raw[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+        }
+        r = fn(pd, pInfo, &total, raw);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return sysv_ret(c, (uint64_t)(int64_t)r);
+        int has_rgba = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (vk_is_rgba_fmt(raw[i].surfaceFormat.format)) { has_rgba = 1; break; }
+        }
+        VkSurfaceFormat2KHR filtered[64];
+        uint32_t fcount = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (has_rgba && vk_is_bgra_fmt(raw[i].surfaceFormat.format)) continue;
+            filtered[fcount++] = raw[i];
+        }
+        if (fcount == 0) {
+            memcpy(filtered, raw, total * sizeof(VkSurfaceFormat2KHR));
+            fcount = total;
+        }
+        if (!pFormats) {
+            *pCount = fcount;
+            return sysv_ret(c, VK_SUCCESS);
+        }
+        uint32_t to_copy = (*pCount < fcount) ? *pCount : fcount;
+        for (uint32_t i = 0; i < to_copy; i++) {
+            pFormats[i].surfaceFormat = filtered[i].surfaceFormat;
+        }
+        VkResult out_res = (*pCount < fcount) ? VK_INCOMPLETE : VK_SUCCESS;
+        *pCount = to_copy;
+        return sysv_ret(c, (uint64_t)(int64_t)out_res);
+    }
+#endif
+    VkResult r = fn(pd, pInfo, pCount, pFormats);
+    return sysv_ret(c, (uint64_t)(int64_t)r);
+}
+
 /* Sanitize Android swapchain parameters (compositeAlpha, preTransform, minImageCount). */
 static int32_t vk_custom_CreateSwapchainKHR(SeCpu *c, void *ctx) {
     PFN_vkCreateSwapchainKHR fn = (PFN_vkCreateSwapchainKHR)ctx;
@@ -3627,6 +3758,10 @@ static uint64_t wrap_vk_symbol(const char *name, void *host_fn) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_CreateInstance, host_fn);
     } else if (strcmp(name, "vkCreateDevice") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_CreateDevice, host_fn);
+    } else if (strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_custom_GetPhysicalDeviceSurfaceFormatsKHR, host_fn);
+    } else if (strcmp(name, "vkGetPhysicalDeviceSurfaceFormats2KHR") == 0) {
+        va = bg3_register_trampoline_ctx(tname, vk_custom_GetPhysicalDeviceSurfaceFormats2KHR, host_fn);
     } else if (strcmp(name, "vkCreateSwapchainKHR") == 0) {
         va = bg3_register_trampoline_ctx(tname, vk_custom_CreateSwapchainKHR, host_fn);
     } else if (strcmp(name, "vkAcquireNextImageKHR") == 0) {

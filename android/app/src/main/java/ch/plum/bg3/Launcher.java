@@ -239,11 +239,14 @@ public class Launcher extends Activity {
         });
         root.addView(resGroup);
 
+        android.widget.HorizontalScrollView drvScroll = new android.widget.HorizontalScrollView(this);
+        drvScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout drvRow = new LinearLayout(this);
         drvRow.setOrientation(LinearLayout.HORIZONTAL);
         drvRow.setGravity(Gravity.CENTER_VERTICAL);
         drvRow.setPadding(0, 14, 0, 6);
-        root.addView(drvRow);
+        drvScroll.addView(drvRow);
+        root.addView(drvScroll);
 
         driverBtn = makeButton("", "#2B2936");
         driverBtn.setOnClickListener(v -> cycleDriverMode());
@@ -261,15 +264,14 @@ public class Launcher extends Activity {
         });
         drvRow.addView(removeDrvBtn);
 
-        copyLogBtn = makeButton(getString(R.string.btn_copy_log), "#2B2936");
-        copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
-        drvRow.addView(copyLogBtn);
-
+        android.widget.HorizontalScrollView perfScroll = new android.widget.HorizontalScrollView(this);
+        perfScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout perfRow = new LinearLayout(this);
         perfRow.setOrientation(LinearLayout.HORIZONTAL);
         perfRow.setGravity(Gravity.CENTER_VERTICAL);
         perfRow.setPadding(0, 8, 0, 4);
-        root.addView(perfRow);
+        perfScroll.addView(perfRow);
+        root.addView(perfScroll);
 
         presetBtn = makeButton("", "#263B32");
         presetBtn.setOnClickListener(v -> cyclePerfPreset());
@@ -298,9 +300,23 @@ public class Launcher extends Activity {
         });
         perfRow.addView(exportSaveBtn);
 
+        /* Dedicated diagnostics row so Copy Log and Export Log (GitHub) are always visible on phone screens. */
+        android.widget.HorizontalScrollView logScroll = new android.widget.HorizontalScrollView(this);
+        logScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout logRow = new LinearLayout(this);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        logRow.setGravity(Gravity.CENTER_VERTICAL);
+        logRow.setPadding(0, 8, 0, 4);
+        logScroll.addView(logRow);
+        root.addView(logScroll);
+
+        copyLogBtn = makeButton(getString(R.string.btn_copy_log), "#2B2936");
+        copyLogBtn.setOnClickListener(v -> copyDiagnosticLog());
+        logRow.addView(copyLogBtn);
+
         exportLogBtn = makeButton(getString(R.string.btn_export_log), "#2B2936");
         exportLogBtn.setOnClickListener(v -> exportDiagnosticLog());
-        perfRow.addView(exportLogBtn);
+        logRow.addView(exportLogBtn);
 
         updateDriverControls();
         updatePresetButton();
